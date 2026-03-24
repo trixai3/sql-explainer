@@ -4,14 +4,15 @@ Implementation patterns for every interactive element type used in SQL Explainer
 
 ## Table of Contents
 1. [Cytoscape.js DAG Graph](#cytoscapejs-dag-graph)
-2. [Side Panel](#side-panel)
-3. [Node Type Legend](#node-type-legend)
-4. [Summary Header](#summary-header)
-5. [SQL Code Block](#sql-code-block)
-6. [Column Mapper (Bipartite)](#column-mapper-bipartite)
-7. [Risk Flag Badges](#risk-flag-badges)
-8. [Tooltips](#tooltips)
-9. [Layout Controls](#layout-controls)
+2. [Side Panel (Tabbed)](#side-panel-tabbed)
+3. [Resizable Side Panel](#resizable-side-panel)
+4. [Node Type Legend](#node-type-legend)
+5. [Summary Header](#summary-header)
+6. [SQL Code Block](#sql-code-block)
+7. [Searchable Column Lineage Table](#searchable-column-lineage-table)
+8. [Risk Flag Badges](#risk-flag-badges)
+9. [Tooltips](#tooltips)
+10. [Layout Controls](#layout-controls)
 
 ---
 
@@ -58,19 +59,48 @@ The core visualization. Renders CTEs, source tables, and the final output as nod
         ], businessMeaning: '...', risks: [...] } },
         { data: { id: 'agg_by_cust', label: 'agg_by_cust', type: 'aggregate_cte', purpose: '...', sql: '...', columnMappings: [
           { inputs: ['customer_id'], transform: null, output: 'customer_id' },
-          { inputs: ['amount'], transform: 'SUM()', output: 'total_spend' },
-          { inputs: ['first_name', 'last_name'], transform: 'CONCAT()', output: 'full_name' },
-          { inputs: [], transform: 'CURRENT_DATE()', output: 'run_date' },
+          { inputs: ['amount'], transform: 'SUM()', output: 'total_spend',
+            reason: 'Lifetime spend across completed orders, used for tier classification' },
+          { inputs: ['first_name', 'last_name'], transform: 'CONCAT()', output: 'full_name',
+            reason: 'Display name for customer-facing reports — legal name format' },
+          { inputs: [], transform: 'CURRENT_DATE()', output: 'run_date',
+            reason: 'Snapshot date stamped on each row for incremental load tracking' },
         ], businessMeaning: '...', risks: [...] } },
 
         // Final output
         { data: { id: 'final', label: 'Final Output', type: 'final_output', purpose: '...', sql: '...', columnMappings: [...], businessMeaning: '...', risks: [...] } },
+
+        // FROM subquery pseudo-node (aliased) — treated exactly like a CTE node
+        { data: { id: 'category_spend', label: 'category_spend', type: 'aggregate_cte',
+            purpose: 'Inline subquery: spend per customer per product category',
+            sql: 'SELECT o.customer_id, p.category, SUM(o.amount) AS total\nFROM orders o JOIN products p ON o.product_id = p.id\nGROUP BY o.customer_id, p.category',
+            columnMappings: [...], businessMeaning: '...', risks: [],
+            isSubquery: true } },  // isSubquery flag for optional visual marker
+
+        // FROM subquery pseudo-node (no alias, derived name)
+        { data: { id: 'subq_orders_products', label: 'subq_orders_products', type: 'transform_cte',
+            purpose: 'Unnamed inline subquery joining orders and products',
+            sql: '...', columnMappings: [...], businessMeaning: '...',
+            risks: ['Unnamed subquery with joins — consider extracting to a named CTE'],
+            isSubquery: true } },
       ],
       edges: [
+        // Normal solid edges — standard data flow
         { data: { source: 'orders', target: 'raw_orders' } },
         { data: { source: 'raw_orders', target: 'agg_by_cust' } },
         { data: { source: 'customers', target: 'agg_by_cust' } },
         { data: { source: 'agg_by_cust', target: 'final' } },
+
+        // FROM subquery: one edge per source table → pseudo-node, then pseudo-node → parent
+        { data: { source: 'orders',   target: 'category_spend' } },
+        { data: { source: 'products', target: 'category_spend' } },
+        { data: { source: 'category_spend', target: 'final' } },
+
+        // Scalar correlated subquery in SELECT — dashed, warning color, labeled with output column
+        { data: { source: 'events', target: 'agg_by_cust', type: 'correlated', label: 'last_event_date' } },
+
+        // WHERE IN / EXISTS — dashed, muted color, labeled with filter role
+        { data: { source: 'vip_list', target: 'raw_orders', type: 'filter_dep', label: 'IN filter' } },
       ]
     },
 
@@ -140,7 +170,7 @@ The core visualization. Renders CTEs, source tables, and the final output as nod
         }
       },
 
-      // --- EDGES ---
+      // --- EDGES (default: solid, normal data flow) ---
       {
         selector: 'edge',
         style: {
@@ -153,6 +183,51 @@ The core visualization. Renders CTEs, source tables, and the final output as nod
           'opacity': 0.7,
           'transition-property': 'line-color, target-arrow-color, opacity, width',
           'transition-duration': '0.15s',
+        }
+      },
+
+      // --- CORRELATED SUBQUERY edge (scalar subquery in SELECT) ---
+      // Dashed, warning yellow — signals per-row execution cost
+      {
+        selector: 'edge[type="correlated"]',
+        style: {
+          'line-style': 'dashed',
+          'line-dash-pattern': [6, 3],
+          'line-color': '#D4A843',
+          'target-arrow-color': '#D4A843',
+          'target-arrow-shape': 'triangle',
+          'curve-style': 'bezier',
+          'arrow-scale': 1.0,
+          'opacity': 0.85,
+          'label': 'data(label)',
+          'font-size': '10px',
+          'color': '#D4A843',
+          'text-background-opacity': 1,
+          'text-background-color': '#FAF7F2',
+          'text-background-padding': '2px',
+          'text-border-opacity': 0,
+        }
+      },
+
+      // --- FILTER DEPENDENCY edge (WHERE IN / EXISTS subquery) ---
+      // Dashed, muted — a filter dependency, not a row-producing flow
+      {
+        selector: 'edge[type="filter_dep"]',
+        style: {
+          'line-style': 'dashed',
+          'line-dash-pattern': [4, 4],
+          'line-color': '#9E9790',
+          'target-arrow-color': '#9E9790',
+          'target-arrow-shape': 'triangle',
+          'curve-style': 'bezier',
+          'arrow-scale': 1.0,
+          'opacity': 0.6,
+          'label': 'data(label)',
+          'font-size': '10px',
+          'color': '#9E9790',
+          'text-background-opacity': 1,
+          'text-background-color': '#FAF7F2',
+          'text-background-padding': '2px',
         }
       },
 
@@ -236,13 +311,19 @@ The core visualization. Renders CTEs, source tables, and the final output as nod
 
 ---
 
-## Side Panel
+## Side Panel (Tabbed)
 
-The detail panel that slides in from the right when a node is clicked. Shows structured annotation for that node.
+The detail panel that slides in from the right when a node is clicked. Uses a 3-tab layout so each section gets its own dedicated vertical space — no more scrolling past long SQL to find column mappings.
+
+**Tabs:**
+1. **Overview & SQL** — business meaning + full syntax-highlighted SQL
+2. **Columns (N)** — searchable column lineage table; N = output column count
+3. **Risks (N)** — shown only when risk flags exist; N = risk count
 
 **HTML:**
 ```html
 <aside class="side-panel" id="side-panel">
+  <div class="panel-resizer" id="panel-resizer"></div>
   <div class="side-panel-content">
     <button class="panel-close" onclick="closeSidePanel()" aria-label="Close panel">&times;</button>
 
@@ -252,24 +333,40 @@ The detail panel that slides in from the right when a node is clicked. Shows str
       <p class="panel-purpose" id="panel-purpose">Raw orders table from production database</p>
     </div>
 
-    <div class="panel-section">
-      <h3 class="panel-section-title">💼 Business Meaning</h3>
-      <p class="panel-business" id="panel-business">One row per order placed by a customer</p>
+    <!-- Tab navigation -->
+    <div class="panel-tabs">
+      <button class="panel-tab active" data-tab="overview" onclick="switchTab('overview')">Overview & SQL</button>
+      <button class="panel-tab" data-tab="lineage" id="tab-btn-lineage" onclick="switchTab('lineage')">
+        Columns <span class="tab-count" id="tab-count-lineage"></span>
+      </button>
+      <button class="panel-tab" data-tab="risks" id="tab-btn-risks" onclick="switchTab('risks')" style="display:none">
+        Risks <span class="tab-count tab-count-warning" id="tab-count-risks"></span>
+      </button>
     </div>
 
-    <div class="panel-section">
-      <h3 class="panel-section-title">🔗 Column Lineage</h3>
-      <div class="col-mapper" id="panel-col-mapper"></div>
+    <!-- Tab: Overview & SQL -->
+    <div class="tab-content active" id="tab-content-overview">
+      <div class="panel-section">
+        <h3 class="panel-section-title">💼 Business Meaning</h3>
+        <p class="panel-business" id="panel-business"></p>
+      </div>
+      <div class="panel-section">
+        <h3 class="panel-section-title">🔍 SQL</h3>
+        <pre class="sql-block"><code id="panel-sql"></code></pre>
+      </div>
     </div>
 
-    <div class="panel-section" id="panel-risks-section" style="display:none">
-      <h3 class="panel-section-title">⚠️ Risk Flags</h3>
+    <!-- Tab: Column Lineage -->
+    <div class="tab-content" id="tab-content-lineage">
+      <div class="col-search-bar">
+        <input type="text" id="col-search" placeholder="Search columns…" oninput="filterColumnTable(this.value)">
+      </div>
+      <div id="panel-col-mapper"></div>
+    </div>
+
+    <!-- Tab: Risks -->
+    <div class="tab-content" id="tab-content-risks">
       <div class="risk-flags" id="panel-risks"></div>
-    </div>
-
-    <div class="panel-section">
-      <h3 class="panel-section-title">🔍 SQL</h3>
-      <pre class="sql-block"><code id="panel-sql"></code></pre>
     </div>
   </div>
 </aside>
@@ -300,8 +397,8 @@ The detail panel that slides in from the right when a node is clicked. Shows str
 }
 
 .panel-header {
-  margin-bottom: var(--space-6);
-  padding-bottom: var(--space-6);
+  margin-bottom: var(--space-5);
+  padding-bottom: var(--space-5);
   border-bottom: 1px solid var(--color-border);
 }
 .panel-node-name {
@@ -318,6 +415,54 @@ The detail panel that slides in from the right when a node is clicked. Shows str
   line-height: var(--leading-normal);
 }
 
+/* Tab navigation */
+.panel-tabs {
+  display: flex;
+  gap: 0;
+  border-bottom: 2px solid var(--color-border);
+  margin-bottom: var(--space-5);
+}
+.panel-tab {
+  padding: var(--space-2) var(--space-4);
+  background: none;
+  border: none;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -2px;
+  font-family: var(--font-body);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--color-text-muted);
+  cursor: pointer;
+  transition: color var(--duration-fast), border-color var(--duration-fast);
+  white-space: nowrap;
+}
+.panel-tab:hover { color: var(--color-text); }
+.panel-tab.active {
+  color: var(--color-accent);
+  border-bottom-color: var(--color-accent);
+  font-weight: 600;
+}
+.tab-count {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 0 6px;
+  border-radius: var(--radius-full);
+  background: var(--color-border-light);
+  font-size: var(--text-xs);
+  font-family: var(--font-mono);
+  color: var(--color-text-secondary);
+  vertical-align: middle;
+}
+.tab-count-warning {
+  background: var(--color-warning-light);
+  color: var(--color-warning);
+}
+
+/* Tab content */
+.tab-content { display: none; }
+.tab-content.active { display: block; }
+
+/* Sections inside tabs */
 .panel-section {
   margin-bottom: var(--space-6);
 }
@@ -342,10 +487,10 @@ The detail panel that slides in from the right when a node is clicked. Shows str
 }
 ```
 
-**JS — open/close panel:**
+**JS — open/close/tab switching:**
 ```javascript
 function openSidePanel(nodeData) {
-  const panel = document.getElementById('side-panel');
+  const panel     = document.getElementById('side-panel');
   const container = document.getElementById('graph-container');
 
   // Type badge
@@ -353,54 +498,130 @@ function openSidePanel(nodeData) {
   badge.textContent = nodeData.type.replace(/_/g, ' ');
   badge.className = 'node-type-badge badge-' + nodeData.type;
 
-  // Basic info
+  // Header
   document.getElementById('panel-node-name').textContent = nodeData.label;
-  document.getElementById('panel-purpose').textContent = nodeData.purpose;
-  document.getElementById('panel-business').textContent = nodeData.businessMeaning;
-
-  // Column lineage
-  const mapperContainer = document.getElementById('panel-col-mapper');
-  if (nodeData.type === 'source_table') {
-    // Source tables: just list output columns (no transformation to show)
-    mapperContainer.innerHTML = `<div class="col-source-list">${
-      (nodeData.columnsOut || []).map(c => `<span class="col-chip col-chip-out">${c}</span>`).join('')
-    }</div>`;
-  } else {
-    renderColumnMapper(nodeData.columnMappings || [], mapperContainer);
-  }
-
-  // Risk flags
-  const risksSection = document.getElementById('panel-risks-section');
-  const risksContainer = document.getElementById('panel-risks');
-  if (nodeData.risks && nodeData.risks.length > 0) {
-    risksSection.style.display = 'block';
-    risksContainer.innerHTML = nodeData.risks.map(r =>
-      `<div class="risk-badge"><span class="risk-icon">⚠</span> ${r}</div>`
-    ).join('');
-  } else {
-    risksSection.style.display = 'none';
-  }
+  document.getElementById('panel-purpose').textContent   = nodeData.purpose;
+  document.getElementById('panel-business').textContent  = nodeData.businessMeaning;
 
   // SQL
   document.getElementById('panel-sql').innerHTML =
     highlightSQL(nodeData.sql || '-- no SQL (source table)');
 
-  // Show panel
+  // Column lineage
+  const mapperContainer = document.getElementById('panel-col-mapper');
+  document.getElementById('col-search').value = '';
+  if (nodeData.type === 'source_table') {
+    const cols = nodeData.columnsOut || [];
+    document.getElementById('tab-count-lineage').textContent = cols.length;
+    mapperContainer.innerHTML = `<div class="col-source-list">${
+      cols.map(c => `<span class="col-chip col-chip-out">${c}</span>`).join('')
+    }</div>`;
+  } else {
+    const mappings = nodeData.columnMappings || [];
+    document.getElementById('tab-count-lineage').textContent = mappings.length;
+    renderColumnTable(mappings, mapperContainer);
+  }
+
+  // Risks tab — show only when risks exist
+  const riskBtn       = document.getElementById('tab-btn-risks');
+  const risksContainer = document.getElementById('panel-risks');
+  if (nodeData.risks && nodeData.risks.length > 0) {
+    riskBtn.style.display = '';
+    document.getElementById('tab-count-risks').textContent = nodeData.risks.length;
+    risksContainer.innerHTML = nodeData.risks.map(r =>
+      `<div class="risk-badge"><span class="risk-icon">⚠</span> ${r}</div>`
+    ).join('');
+  } else {
+    riskBtn.style.display = 'none';
+  }
+
+  // Always open on Overview tab
+  switchTab('overview');
+
+  // Show panel; keep graph container right-edge in sync with current panel width
   panel.classList.add('open');
   container.classList.add('panel-open');
+  const w = parseInt(panel.style.width) || 420;
+  container.style.right = w + 'px';
 }
 
 function closeSidePanel() {
-  document.getElementById('side-panel').classList.remove('open');
-  document.getElementById('graph-container').classList.remove('panel-open');
+  const panel     = document.getElementById('side-panel');
+  const container = document.getElementById('graph-container');
+  panel.classList.remove('open');
+  container.classList.remove('panel-open');
+  container.style.right = '';
 }
 
-function renderColumnList(columns) {
-  if (columns.length === 0) return '<span class="no-columns">—</span>';
-  return columns.map(col =>
-    `<span class="column-chip">${col}</span>`
-  ).join('');
+function switchTab(tabName) {
+  document.querySelectorAll('.panel-tab').forEach(t => t.classList.remove('active'));
+  document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
+  document.querySelector(`.panel-tab[data-tab="${tabName}"]`).classList.add('active');
+  document.getElementById('tab-content-' + tabName).classList.add('active');
 }
+```
+
+---
+
+## Resizable Side Panel
+
+Drag handle anchored to the left border of the side panel. Lets users stretch the panel from its default 420px up to 80% of the viewport — essential when reviewing long SQL or nodes with many columns.
+
+**HTML** (already included in the Side Panel markup above — the `<div class="panel-resizer">` is the first child of `<aside class="side-panel">`):
+```html
+<div class="panel-resizer" id="panel-resizer"></div>
+```
+
+**CSS:**
+```css
+.panel-resizer {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 8px;
+  cursor: col-resize;
+  background: transparent;
+  z-index: 10;
+  transition: background var(--duration-fast);
+}
+.panel-resizer:hover,
+.panel-resizer.dragging {
+  background: var(--color-accent-muted);
+  opacity: 0.35;
+}
+```
+
+**JS:**
+```javascript
+(function() {
+  const resizer = document.getElementById('panel-resizer');
+  const panel   = document.getElementById('side-panel');
+  const graph   = document.getElementById('graph-container');
+  let   active  = false;
+
+  resizer.addEventListener('mousedown', (e) => {
+    active = true;
+    resizer.classList.add('dragging');
+    document.addEventListener('mousemove', onMove);
+    document.addEventListener('mouseup',   onUp);
+    e.preventDefault();
+  });
+
+  function onMove(e) {
+    if (!active) return;
+    const w = Math.max(320, Math.min(window.innerWidth * 0.8, window.innerWidth - e.clientX));
+    panel.style.width = w + 'px';
+    if (panel.classList.contains('open')) graph.style.right = w + 'px';
+  }
+
+  function onUp() {
+    active = false;
+    resizer.classList.remove('dragging');
+    document.removeEventListener('mousemove', onMove);
+    document.removeEventListener('mouseup',   onUp);
+  }
+})();
 ```
 
 ---
@@ -432,7 +653,27 @@ Color key shown in the bottom-left corner of the graph, identifying each node ty
     <span class="legend-dot" style="background: var(--node-final)"></span>
     Final Output
   </div>
+  <!-- Edge type legend entries -->
+  <div class="legend-item">
+    <span class="legend-edge-dashed" style="border-color: #D4A843"></span>
+    Correlated Subquery
+  </div>
+  <div class="legend-item">
+    <span class="legend-edge-dashed" style="border-color: #9E9790"></span>
+    Filter Dependency
+  </div>
 </div>
+```
+
+**CSS — add edge legend entries:**
+```css
+.legend-edge-dashed {
+  display: inline-block;
+  width: 20px;
+  height: 0;
+  border-top: 2px dashed currentColor;
+  vertical-align: middle;
+}
 ```
 
 **CSS:** See `design-system.md` → Node Legend section.
@@ -550,113 +791,106 @@ See `references/sql-syntax-highlighting.md` for the full color scheme.
 
 ---
 
-## Column Mapper (Bipartite)
+## Searchable Column Lineage Table
 
-Bipartite flow diagram showing how input columns map to output columns through a transformation. Rendered inside the side panel for all CTE nodes. Source tables show a simpler flat chip list instead (no transformation to show).
+Replaces the old bipartite flow diagram. An interactive table scales to any number of columns and lets users search by column name, source, or transformation — essential when a CTE has 20+ columns.
 
-**Data shape** (per node in Cytoscape elements):
+**Data shape** (per node):
 ```javascript
 // For CTEs:
 columnMappings: [
-  // pass-through — no reason needed
+  // pass-through — transform is null, no reason needed
   { inputs: ['customer_id'], transform: null, output: 'customer_id' },
-  // non-trivial: reason explains the business logic behind the transformation
-  { inputs: ['amount'], transform: 'SUM()', output: 'total_spend',
+
+  // transform = FULL SQL expression (not just the function name)
+  { inputs: ['amount'], transform: 'SUM(fo.amount)', output: 'total_spend',
     reason: 'Lifetime spend across all completed orders, used for tier classification' },
-  // many-to-one with reason
-  { inputs: ['first_name', 'last_name'], transform: 'CONCAT()', output: 'full_name',
+
+  // many-to-one: full expression reveals separator/dialect
+  { inputs: ['first_name', 'last_name'],
+    transform: "first_name || ' ' || last_name",
+    output: 'full_name',
     reason: 'Display name for customer-facing reports — legal name format' },
-  // computed (no source column) — reason often helpful
+
+  // computed (no source): full expression
   { inputs: [], transform: 'CURRENT_DATE()', output: 'run_date',
     reason: 'Snapshot date stamped on each row for incremental load tracking' },
-  // simple type cast — no reason needed
-  { inputs: ['created_at'], transform: 'DATE()', output: 'created_date' },
-]
-// reason is optional — only set for non-trivial transformations (multi-column combines,
-// business formulas, CASE logic, window functions with specific partitioning intent).
-// Never set for simple pass-throughs or trivial type casts.
 
-// For source tables (no mapper, just chips):
+  // type cast: full expression; reason only if non-obvious
+  { inputs: ['created_at'], transform: 'created_at::DATE', output: 'created_date' },
+
+  // CASE: full expression shows actual thresholds
+  { inputs: ['total_spend'],
+    transform: "CASE\n  WHEN total_spend >= 1000 THEN 'platinum'\n  WHEN total_spend >= 500  THEN 'gold'\n  ELSE 'bronze'\nEND",
+    output: 'customer_tier',
+    reason: 'Loyalty tier driven by 3-month rolling spend' },
+]
+// transform: the exact SQL expression that produces the output column — null for plain pass-throughs.
+// reason: business context — skip for trivial casts and obvious pass-throughs.
+
+// For source tables (flat chip list, no table):
 columnsOut: ['order_id', 'customer_id', 'amount', 'status']
 ```
 
-**HTML** (inside side panel):
+**HTML** (inside the Column Lineage tab — already in the Side Panel markup):
 ```html
-<div class="col-mapper" id="panel-col-mapper"></div>
+<div class="col-search-bar">
+  <input type="text" id="col-search" placeholder="Search columns…" oninput="filterColumnTable(this.value)">
+</div>
+<div id="panel-col-mapper"></div>
 ```
 
 **CSS:**
 ```css
-/* Mapper container */
-.col-mapper {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-3);
+/* Search bar */
+.col-search-bar {
+  margin-bottom: var(--space-4);
 }
-
-/* Each mapping row: [inputs] [connector] [output] */
-.col-map-row {
-  display: grid;
-  grid-template-columns: 1fr 80px 1fr;
-  align-items: center;
-  min-height: 28px;
-}
-
-/* Input side — right-aligned chips */
-.col-map-lhs {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-1);
-  align-items: flex-end;
-}
-
-/* Many-to-one: bracket on the right edge of lhs */
-.col-map-many .col-map-lhs {
-  border-right: 2px solid var(--color-border);
-  padding-right: var(--space-2);
-  border-radius: 0 4px 4px 0;
-}
-
-/* Output side — left-aligned */
-.col-map-rhs {
-  display: flex;
-  align-items: center;
-}
-
-/* Center connector: label + horizontal arrow */
-.col-map-mid {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 3px;
-  padding: 0 var(--space-2);
-}
-.col-map-label {
-  font-family: var(--font-mono);
-  font-size: 10px;
-  color: var(--color-accent);
-  white-space: nowrap;
-  background: var(--color-accent-light);
-  padding: 1px 6px;
-  border-radius: var(--radius-full);
-  max-width: 76px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.col-map-arrow {
+.col-search-bar input {
   width: 100%;
-  height: 2px;
-  background: var(--color-border);
-  position: relative;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  background: var(--color-surface);
+  color: var(--color-text);
+  box-sizing: border-box;
+  transition: border-color var(--duration-fast);
 }
-.col-map-arrow::after {
-  content: '';
-  position: absolute;
-  right: -1px;
-  top: -4px;
-  border-left: 6px solid var(--color-border);
-  border-top: 4px solid transparent;
-  border-bottom: 4px solid transparent;
+.col-search-bar input:focus {
+  outline: none;
+  border-color: var(--color-accent-muted);
+}
+.col-search-bar input::placeholder {
+  color: var(--color-text-muted);
+}
+
+/* Table */
+.col-lineage-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--text-sm);
+}
+.col-lineage-table th {
+  text-align: left;
+  font-family: var(--font-display);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--color-text-muted);
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 2px solid var(--color-border);
+}
+.col-lineage-table td {
+  padding: var(--space-2) var(--space-3);
+  vertical-align: top;
+  border-bottom: 1px solid var(--color-border-light);
+  line-height: var(--leading-normal);
+}
+.col-table-row:hover td {
+  background: var(--color-accent-light);
 }
 
 /* Column chips */
@@ -672,6 +906,7 @@ columnsOut: ['order_id', 'customer_id', 'amount', 'status']
 }
 .col-chip-out {
   border-color: var(--color-accent-muted);
+  background: var(--color-accent-light);
 }
 .col-chip-computed {
   background: transparent;
@@ -680,64 +915,88 @@ columnsOut: ['order_id', 'customer_id', 'amount', 'status']
   border-style: dashed;
 }
 
-/* Reason annotation — shown only for non-trivial transformations */
-.col-map-reason {
-  grid-column: 1 / -1;
-  font-size: var(--text-xs);
-  font-style: italic;
-  color: var(--color-text-muted);
-  padding-left: calc(1fr + 80px); /* visually aligns under the output */
-  margin-top: calc(-1 * var(--space-1));
-}
-.col-map-reason::before {
-  content: '↳ ';
-  color: var(--color-accent-muted);
-}
-
 /* Source table: flat chip list */
 .col-source-list {
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-2);
+  padding-top: var(--space-2);
+}
+
+/* SQL expression block inside the Logic & Meaning cell */
+.col-expr-block {
+  display: block;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: #A6E3A1;                      /* soft green — readable on dark bg */
+  background: rgba(30, 30, 46, 0.82);  /* IDE-dark, same family as .sql-block */
+  padding: 3px 8px;
+  border-radius: 5px;
+  white-space: pre-wrap;               /* preserves CASE / multi-line indentation */
+  word-break: break-all;
+  line-height: 1.6;
+}
+.col-reason {
+  display: block;
+  margin-top: 4px;
+  font-size: var(--text-xs);
+  font-style: italic;
+  color: var(--color-text-secondary);
+}
+.col-passthrough {
+  font-size: var(--text-xs);
+  color: var(--color-text-muted);
+  font-style: italic;
 }
 ```
 
-**JS — render function:**
+**JS — render + search:**
 ```javascript
-function renderColumnMapper(mappings, container) {
+function renderColumnTable(mappings, container) {
   if (!mappings || mappings.length === 0) {
     container.innerHTML = '<span style="color:var(--color-text-muted);font-style:italic;font-size:var(--text-sm)">No column mapping available</span>';
     return;
   }
 
-  container.innerHTML = mappings.map(m => {
-    const inputsHtml = m.inputs.length > 0
-      ? m.inputs.map(i => `<span class="col-chip">${i}</span>`).join('')
-      : `<span class="col-chip col-chip-computed">—</span>`;
+  const rows = mappings.map(m => {
+    const sources = m.inputs.length > 0
+      ? m.inputs.map(i => `<span class="col-chip">${i}</span>`).join(' ')
+      : `<span class="col-chip col-chip-computed">computed</span>`;
 
-    const labelHtml = m.transform
-      ? `<span class="col-map-label" title="${m.transform}">${m.transform}</span>`
+    const transformHtml = m.transform
+      ? `<code class="col-expr-block">${m.transform.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}</code>`
       : '';
-
-    const manyClass = m.inputs.length > 1 ? ' col-map-many' : '';
-
     const reasonHtml = m.reason
-      ? `<div class="col-map-reason">${m.reason}</div>`
-      : '';
+      ? `<span class="col-reason">${m.reason}</span>`
+      : (!m.transform ? `<span class="col-passthrough">pass-through</span>` : '');
+    const logicHtml = [transformHtml, reasonHtml].filter(Boolean).join('');
 
     return `
-      <div class="col-map-row${manyClass}">
-        <div class="col-map-lhs">${inputsHtml}</div>
-        <div class="col-map-mid">
-          ${labelHtml}
-          <div class="col-map-arrow"></div>
-        </div>
-        <div class="col-map-rhs">
-          <span class="col-chip col-chip-out">${m.output}</span>
-        </div>
-        ${reasonHtml}
-      </div>`;
+      <tr class="col-table-row">
+        <td><span class="col-chip col-chip-out">${m.output}</span></td>
+        <td>${sources}</td>
+        <td>${logicHtml}</td>
+      </tr>`;
   }).join('');
+
+  container.innerHTML = `
+    <table class="col-lineage-table">
+      <thead>
+        <tr>
+          <th>Output</th>
+          <th>Source(s)</th>
+          <th>Logic &amp; Meaning</th>
+        </tr>
+      </thead>
+      <tbody>${rows}</tbody>
+    </table>`;
+}
+
+function filterColumnTable(query) {
+  const q = query.toLowerCase();
+  document.querySelectorAll('.col-table-row').forEach(row => {
+    row.style.display = row.textContent.toLowerCase().includes(q) ? '' : 'none';
+  });
 }
 ```
 

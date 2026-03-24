@@ -276,6 +276,8 @@ body {
 }
 
 /* Side panel — slides from right */
+/* Default width is 420px; the resizer JS overrides panel.style.width dynamically.
+   graph-container.style.right is kept in sync by openSidePanel() and the resizer. */
 .side-panel {
   position: fixed;
   top: 60px;
@@ -295,6 +297,7 @@ body {
 }
 .side-panel-content {
   padding: var(--space-6);
+  position: relative; /* needed for panel-resizer absolute positioning */
 }
 
 /* Node legend — positioned in bottom-left of graph area */

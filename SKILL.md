@@ -62,14 +62,18 @@ Parse the SQL query using LLM understanding (no parser library needed — Claude
 - All **CTEs** — name, full SQL body, position in the chain
 - The **final SELECT** — the main output query
 - **Dependency edges** — which CTE references which other CTE or source table
-- **Column lineage** — which columns flow from source → through CTEs → to final output, structured as `{ inputs, transform, output, reason? }` mappings. Populate `reason` only for non-trivial transformations: multi-column combinations, business formulas, CASE logic, window functions with specific partitioning intent. Never for simple pass-throughs or type casts.
+- **Column lineage** — which columns flow from source → through CTEs → to final output, structured as `{ inputs, transform, output, reason? }` mappings. `transform` must be the **full SQL expression** that produces the output column (e.g. `SUM(fo.amount)`, `first_name || ' ' || last_name`, the complete `CASE…END` block) — never just a function name like `SUM()`. Use `null` for plain pass-throughs. Populate `reason` only for non-trivial transformations where the business intent isn't obvious from the expression alone.
+- **Subqueries** — classify each by location and handle differently (see Gotchas for full rules):
+  - `FROM (...)` subquery → **pseudo-node** in the DAG; draw edges from every table it references
+  - Scalar subquery in `SELECT` → **no node**; dashed `type:'correlated'` edge from referenced table; full expression in `transform`; risk flag on parent
+  - `WHERE IN / EXISTS (...)` → **no node**; dashed `type:'filter_dep'` edge from referenced table; no new columns
 
 **Build the dependency graph internally:**
 ```
 Source tables → CTE layer 1 → CTE layer 2 → ... → Final output
 ```
 
-Every CTE becomes a node. Every reference (FROM, JOIN) becomes a directed edge. Source tables are root nodes. The final SELECT is the terminal node.
+Every CTE becomes a node. Every FROM reference becomes a directed edge. FROM subqueries become pseudo-nodes. Scalar/filter subqueries become dashed edges. Source tables are root nodes. The final SELECT is the terminal node.
 
 ### Phase 2: Node Annotation
 
@@ -92,13 +96,13 @@ Risk flags:       ⚠ NULL customer_id rows will be dropped by GROUP BY
 
 **Node type classification:**
 
-| Type | Color | When to assign |
-|---|---|---|
-| `source_table` | Blue (`#2A7B9B`) | Raw tables/views referenced in FROM/JOIN that are not CTEs |
-| `filter_cte` | Green (`#2D8B55`) | CTEs that primarily filter rows (WHERE-heavy, minimal column changes) |
+| Type            | Color              | When to assign                                                                                                                 |
+| --------------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------ |
+| `source_table`  | Blue (`#2A7B9B`)   | Raw tables/views referenced in FROM/JOIN that are not CTEs                                                                     |
+| `filter_cte`    | Green (`#2D8B55`)  | CTEs that primarily filter rows (WHERE-heavy, minimal column changes)                                                          |
 | `transform_cte` | Yellow (`#D4A843`) | CTEs that reshape, enrich, or add calculated columns — JOINs to bring in new columns, CASE expressions, string ops, type casts |
-| `aggregate_cte` | Orange (`#D97B3F`) | CTEs that GROUP BY, use window functions, or aggregate |
-| `final_output` | Purple (`#7B6DAA`) | The main SELECT / terminal query |
+| `aggregate_cte` | Orange (`#D97B3F`) | CTEs that GROUP BY, use window functions, or aggregate                                                                         |
+| `final_output`  | Purple (`#7B6DAA`) | The main SELECT / terminal query                                                                                               |
 
 **Risk flag detection — check each node for:**
 - ⚠ **LEFT JOIN data loss** — LEFT JOIN where downstream logic doesn't handle NULLs
@@ -118,7 +122,11 @@ Generate a single HTML file with embedded CSS and JavaScript. Read `references/d
 
 2. **Cytoscape.js DAG** — render all nodes and edges. Use the `dagre` layout (hierarchical, left-to-right or top-to-bottom). Color nodes by type. Style edges with arrows. Enable pan, zoom, and click interactions.
 
-3. **Side panel** — clicking any node opens the side panel with: node name, type badge, purpose description, full SQL snippet with syntax highlighting, columns in/out, business meaning, risk flag badges. Clicking the graph background closes the panel.
+3. **Side panel** — clicking any node opens a tabbed side panel. Three tabs:
+   - **Overview & SQL**: node name, type badge, purpose, business meaning, full syntax-highlighted SQL
+   - **Columns (N)**: searchable column lineage table (Output | Source(s) | Logic & Meaning) with a live search bar — replaces the old bipartite diagram; scales to 30+ columns
+   - **Risks (N)**: risk flag badges — tab only appears when risks exist
+   The panel has a drag handle on its left edge so users can widen it for long SQL or dense column lists. Clicking the graph background closes the panel.
 
 4. **Summary header** — at the top of the page: query title (auto-generated or user-provided), business-level one-liner of what the query produces, node count, and a color legend for node types.
 
@@ -183,8 +191,49 @@ The visual design should feel like a **modern data engineering tool** — clean,
 ### Missing CTE Dependencies
 When a CTE references another CTE inside a subquery or EXISTS clause, it's easy to miss that edge. Scan the full body of each CTE for all references to other CTE names, not just the FROM clause.
 
-### Subqueries vs CTEs
-Some queries use inline subqueries instead of (or alongside) CTEs. If a subquery is significant enough (more than a simple scalar), promote it to a pseudo-node in the graph labeled as "Subquery in [parent CTE]" — don't silently absorb it.
+### Subqueries — Full Decision Tree
+
+Subqueries must never be silently absorbed. Every subquery creates at least one DAG edge. Apply these rules:
+
+**Rule 1 — FROM subquery → pseudo-node**
+```sql
+FROM (SELECT ...) AS alias          -- has alias: node name = alias
+FROM (SELECT o.id, p.name           -- no alias, single source: node name = subq_orders
+      FROM orders o ...)
+FROM (SELECT o.id, p.name           -- no alias, joins: node name = subq_orders_products
+      FROM orders o JOIN products p ...)
+```
+- Classify the node as `filter_cte` / `transform_cte` / `aggregate_cte` based on its content
+- Draw one solid edge from **each** source table/CTE it references into the pseudo-node
+- Draw one solid edge from the pseudo-node to its parent
+- If unnamed AND has JOINs: add risk flag "Unnamed subquery with joins — consider extracting to a named CTE"
+
+**Rule 2 — Scalar subquery in SELECT → dashed correlated edge**
+```sql
+SELECT u.id,
+       (SELECT COUNT(*) FROM orders o WHERE o.customer_id = u.id) AS order_count
+--      ↑ no node, but draw a dashed edge: orders --correlated--> parent
+```
+- No pseudo-node
+- Edge: `{ source: 'orders', target: 'parent_node', type: 'correlated', label: 'order_count' }`
+- Column lineage: `{ inputs: [], transform: '(SELECT COUNT(*) FROM orders o WHERE o.customer_id = u.id)', output: 'order_count' }`
+- Risk flag on parent: "Correlated subquery producing `order_count` re-executes once per outer row — consider rewriting as a LEFT JOIN or CTE"
+
+**Rule 3 — WHERE IN / EXISTS → dashed filter_dep edge**
+```sql
+WHERE customer_id IN (SELECT customer_id FROM vip_list WHERE tier = 'gold')
+WHERE EXISTS (SELECT 1 FROM flags f WHERE f.user_id = u.id)
+```
+- No pseudo-node, no new columns
+- Edge: `{ source: 'vip_list', target: 'parent_node', type: 'filter_dep', label: 'IN filter' }`
+- No column lineage entry needed
+- Risk flag for correlated EXISTS: "Correlated EXISTS re-executes per outer row"
+
+**Naming hierarchy for unnamed FROM subqueries:**
+1. Has alias → use alias as-is
+2. No alias, single source table → `subq_<table>`
+3. No alias, multiple source tables (JOINs) → `subq_<first_table>_<second_table>`
+4. If more than 2 tables → `subq_<first_table>_joined`
 
 ### Self-Referencing CTEs (Recursive)
 Recursive CTEs (WITH RECURSIVE) reference themselves. Handle these by marking the node with a self-loop edge and a "recursive" badge. Annotate the base case vs recursive case.
