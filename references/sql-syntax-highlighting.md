@@ -6,7 +6,7 @@ CSS classes and color assignments for syntax-highlighting SQL code in the side p
 
 ```css
 /* SQL syntax highlighting tokens */
-.sql-keyword   { color: #CBA6F7; font-weight: 600; }  /* purple — SELECT, FROM, WHERE, JOIN, GROUP BY, ORDER BY, HAVING, LIMIT, INSERT, UPDATE, DELETE, CREATE, ALTER, DROP, WITH, AS, ON, AND, OR, NOT, IN, EXISTS, BETWEEN, LIKE, CASE, WHEN, THEN, ELSE, END, UNION, ALL, DISTINCT, IS, NULL, TRUE, FALSE, INNER, LEFT, RIGHT, FULL, OUTER, CROSS, RECURSIVE */
+.sql-keyword   { color: #CBA6F7; font-weight: 600; }  /* purple — SELECT, FROM, WHERE, JOIN, GROUP BY, ORDER BY, HAVING, LIMIT, INSERT, UPDATE, DELETE, MERGE, CREATE, ALTER, DROP, WITH, AS, ON, AND, OR, NOT, IN, EXISTS, BETWEEN, LIKE, CASE, WHEN, THEN, ELSE, END, BEGIN, DECLARE, PROCEDURE, UNION, ALL, DISTINCT, IS, NULL, TRUE, FALSE, INNER, LEFT, RIGHT, FULL, OUTER, CROSS, RECURSIVE, LATERAL, PIVOT */
 .sql-function  { color: #89B4FA; }  /* blue — SUM, COUNT, AVG, MIN, MAX, COALESCE, NULLIF, CAST, EXTRACT, DATE_TRUNC, ROW_NUMBER, RANK, DENSE_RANK, LAG, LEAD, FIRST_VALUE, LAST_VALUE, STRING_AGG, ARRAY_AGG, UNNEST, IFNULL, IF, IIF, NVL, CONCAT, LENGTH, UPPER, LOWER, TRIM, SUBSTRING, REPLACE, ROUND, FLOOR, CEIL, ABS, OVER, PARTITION BY, ROWS, RANGE */
 .sql-string    { color: #A6E3A1; }  /* green — 'single-quoted strings' */
 .sql-number    { color: #FAB387; }  /* peach — numeric literals: 42, 3.14, -1 */
@@ -39,10 +39,11 @@ These multi-word sequences should be highlighted as a single keyword span:
 
 - `GROUP BY`, `ORDER BY`, `PARTITION BY`
 - `INNER JOIN`, `LEFT JOIN`, `RIGHT JOIN`, `FULL OUTER JOIN`, `CROSS JOIN`, `LEFT OUTER JOIN`, `RIGHT OUTER JOIN`
+- `LEFT JOIN LATERAL`, `CROSS JOIN LATERAL`
 - `IS NULL`, `IS NOT NULL`
 - `NOT IN`, `NOT EXISTS`, `NOT BETWEEN`, `NOT LIKE`
 - `UNION ALL`, `EXCEPT ALL`, `INTERSECT ALL`
-- `INSERT INTO`, `DELETE FROM`, `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`
+- `INSERT INTO`, `DELETE FROM`, `MERGE INTO`, `CREATE TABLE`, `CREATE VIEW`, `CREATE PROCEDURE`, `ALTER TABLE`, `DROP TABLE`
 - `WITH RECURSIVE`
 
 ## BigQuery-Specific Tokens
@@ -91,32 +92,47 @@ A helper function to apply syntax highlighting to raw SQL strings. Include this 
 
 ```javascript
 function highlightSQL(sql) {
-  // Escape HTML entities first
-  let s = sql.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  function escapeHtml(text) {
+    return text
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+  }
 
-  // Comments: -- to end of line
-  s = s.replace(/(--[^\n]*)/g, '<span class="sql-comment">$1</span>');
+  // Always tokenize the raw SQL and restore placeholders at the end.
+  // Never run later regex passes over already-inserted <span> markup.
+  let s = escapeHtml(sql);
+  const tokens = [];
 
-  // Strings: 'single-quoted'
-  s = s.replace(/('(?:[^'\\]|\\.)*')/g, '<span class="sql-string">$1</span>');
+  function stash(html) {
+    const key = `@@SQLTOK_${tokens.length}@@`;
+    tokens.push({ key, html });
+    return key;
+  }
 
-  // Numbers: integer/decimal
-  s = s.replace(/\b(\d+\.?\d*)\b/g, '<span class="sql-number">$1</span>');
+  function replaceAllChunks(input, regex, render) {
+    return input.replace(regex, (...args) => stash(render(args[0])));
+  }
+
+  // Protect comments and strings first.
+  s = replaceAllChunks(s, /(--[^\n]*)/g, (match) => `<span class="sql-comment">${match}</span>`);
+  s = replaceAllChunks(s, /('(?:[^'\\]|\\.)*')/g, (match) => `<span class="sql-string">${match}</span>`);
 
   // Multi-word keywords (must come before single keywords)
   const multiKeywords = [
     'GROUP BY', 'ORDER BY', 'PARTITION BY',
     'INNER JOIN', 'LEFT OUTER JOIN', 'RIGHT OUTER JOIN', 'FULL OUTER JOIN',
+    'LEFT JOIN LATERAL', 'CROSS JOIN LATERAL',
     'LEFT JOIN', 'RIGHT JOIN', 'CROSS JOIN',
     'IS NOT NULL', 'IS NULL',
     'NOT IN', 'NOT EXISTS', 'NOT BETWEEN', 'NOT LIKE',
     'UNION ALL', 'EXCEPT ALL', 'INTERSECT ALL',
-    'INSERT INTO', 'DELETE FROM', 'CREATE TABLE', 'ALTER TABLE', 'DROP TABLE',
+    'INSERT INTO', 'DELETE FROM', 'MERGE INTO', 'CREATE TABLE', 'CREATE VIEW', 'CREATE PROCEDURE', 'ALTER TABLE', 'DROP TABLE',
     'WITH RECURSIVE'
   ];
   multiKeywords.forEach(kw => {
     const regex = new RegExp('\\b(' + kw + ')\\b', 'gi');
-    s = s.replace(regex, '<span class="sql-keyword">$1</span>');
+    s = replaceAllChunks(s, regex, (match) => `<span class="sql-keyword">${match}</span>`);
   });
 
   // Single keywords
@@ -124,17 +140,16 @@ function highlightSQL(sql) {
     'SELECT', 'FROM', 'WHERE', 'AND', 'OR', 'NOT', 'IN', 'EXISTS',
     'BETWEEN', 'LIKE', 'AS', 'ON', 'JOIN', 'WITH', 'HAVING', 'LIMIT',
     'OFFSET', 'DISTINCT', 'ALL', 'UNION', 'EXCEPT', 'INTERSECT',
-    'CASE', 'WHEN', 'THEN', 'ELSE', 'END', 'OVER', 'ROWS', 'RANGE',
-    'INSERT', 'UPDATE', 'DELETE', 'CREATE', 'ALTER', 'DROP', 'SET',
+    'CASE', 'WHEN', 'THEN', 'ELSE', 'END', 'BEGIN', 'OVER', 'ROWS', 'RANGE',
+    'INSERT', 'UPDATE', 'DELETE', 'MERGE', 'CREATE', 'ALTER', 'DROP', 'SET',
     'VALUES', 'INTO', 'TABLE', 'VIEW', 'INDEX', 'IF', 'RECURSIVE',
-    'ASC', 'DESC', 'NULLS', 'FIRST', 'LAST', 'LATERAL', 'UNNEST',
-    'TRUE', 'FALSE', 'NULL', 'DEFAULT', 'CASCADE', 'RETURNS',
+    'ASC', 'DESC', 'NULLS', 'FIRST', 'LAST', 'LATERAL', 'PIVOT', 'UNNEST',
+    'TRUE', 'FALSE', 'NULL', 'DEFAULT', 'CASCADE', 'RETURNS', 'PROCEDURE', 'DECLARE',
     'INNER', 'LEFT', 'RIGHT', 'FULL', 'OUTER', 'CROSS', 'NATURAL'
   ];
   keywords.forEach(kw => {
-    // Only match if not already inside a span
-    const regex = new RegExp('(?<!<[^>]*)\\b(' + kw + ')\\b(?![^<]*>)', 'gi');
-    s = s.replace(regex, '<span class="sql-keyword">$1</span>');
+    const regex = new RegExp('\\b(' + kw + ')\\b', 'gi');
+    s = replaceAllChunks(s, regex, (match) => `<span class="sql-keyword">${match}</span>`);
   });
 
   // Functions (word followed by parenthesis)
@@ -152,16 +167,32 @@ function highlightSQL(sql) {
     'TO_CHAR', 'TO_DATE', 'TO_NUMBER', 'PARSE_DATE', 'FORMAT_DATE'
   ];
   functions.forEach(fn => {
-    const regex = new RegExp('(?<!<[^>]*)\\b(' + fn + ')\\b(?![^<]*>)', 'gi');
-    s = s.replace(regex, '<span class="sql-function">$1</span>');
+    const regex = new RegExp('\\b(' + fn + ')\\b', 'gi');
+    s = replaceAllChunks(s, regex, (match) => `<span class="sql-function">${match}</span>`);
   });
 
-  // Operators
-  s = s.replace(/(&lt;&gt;|!=|&lt;=|&gt;=|&lt;|&gt;|::|=|\|\|)/g,
-    '<span class="sql-operator">$1</span>');
+  // Numbers and operators come after keywords/functions but still use placeholders,
+  // so they cannot corrupt class="..." attributes in generated markup.
+  s = replaceAllChunks(s, /\b(\d+\.?\d*)\b/g, (match) => `<span class="sql-number">${match}</span>`);
+  s = replaceAllChunks(s, /(&lt;&gt;|!=|&lt;=|&gt;=|&lt;|&gt;|::|=|\|\|)/g, (match) => `<span class="sql-operator">${match}</span>`);
+
+  tokens.forEach(({ key, html }) => {
+    s = s.replaceAll(key, html);
+  });
+
+  // Final invariant check: highlighting must not change the underlying SQL text.
+  if (typeof document !== 'undefined') {
+    const probe = document.createElement('div');
+    probe.innerHTML = s;
+    if (probe.textContent !== sql) {
+      return escapeHtml(sql);
+    }
+  }
 
   return s;
 }
 ```
 
-**Note:** This regex-based highlighter is a best-effort solution for inline highlighting in a self-contained HTML file. It handles the vast majority of SQL patterns correctly. Edge cases (nested quotes, complex BigQuery backtick expressions) may occasionally mis-highlight — this is acceptable since the primary purpose is readability, not compiler-grade parsing.
+**Validation guardrail:** After highlighting, stripping all HTML tags from the rendered SQL block must reproduce the original SQL text exactly. If that invariant fails, the highlighter is mutating content and should not ship.
+
+**Note:** This regex-based highlighter is still a best-effort solution for inline highlighting in a self-contained HTML file. It handles the vast majority of SQL patterns correctly. Edge cases (nested quotes, complex BigQuery backtick expressions) may occasionally mis-highlight — but it must never corrupt the SQL text itself.

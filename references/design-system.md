@@ -69,6 +69,7 @@ Each node type in the DAG has a distinctive color used for the Cytoscape node fi
   --node-transform:  #D4A843;    /* yellow/golden — transform CTEs */
   --node-aggregate:  #D97B3F;    /* orange — aggregate CTEs */
   --node-final:      #7B6DAA;    /* purple — final output */
+  --node-target:     #B85C4B;    /* red/terracotta — written or materialized target tables */
 
   /* Lighter tints for background fills in side panel badges */
   --node-source-light:    #E4F2F7;
@@ -76,6 +77,7 @@ Each node type in the DAG has a distinctive color used for the Cytoscape node fi
   --node-transform-light: #FDF5E3;
   --node-aggregate-light: #FDE8D6;
   --node-final-light:     #F0ECF5;
+  --node-target-light:    #F7E7E3;
 }
 ```
 
@@ -101,6 +103,10 @@ Each node type in the DAG has a distinctive color used for the Cytoscape node fi
 {
   selector: 'node[type="final_output"]',
   style: { 'background-color': '#7B6DAA', 'color': '#fff' }
+},
+{
+  selector: 'node[type="target_table"]',
+  style: { 'background-color': '#B85C4B', 'color': '#fff' }
 }
 ```
 

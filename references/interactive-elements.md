@@ -37,6 +37,10 @@ The core visualization. Renders CTEs, source tables, and the final output as nod
 **JS — Initialize Cytoscape:**
 ```javascript
 (function() {
+  function getDisplayNodeName(nodeData) {
+    return nodeData.label;
+  }
+
   // Register dagre layout
   cytoscape.use(cytoscapeDagre);
 
@@ -70,8 +74,8 @@ The core visualization. Renders CTEs, source tables, and the final output as nod
         // Final output
         { data: { id: 'final', label: 'Final Output', type: 'final_output', purpose: '...', sql: '...', columnMappings: [...], businessMeaning: '...', risks: [...] } },
 
-        // FROM subquery pseudo-node (aliased) — treated exactly like a CTE node
-        { data: { id: 'category_spend', label: 'category_spend', type: 'aggregate_cte',
+        // FROM subquery pseudo-node (aliased) — treated like a regular graph node, but labeled as a subquery in human-facing text
+        { data: { id: 'category_spend', label: 'category_spend', alias: 'a', type: 'aggregate_cte',
             purpose: 'Inline subquery: spend per customer per product category',
             sql: 'SELECT o.customer_id, p.category, SUM(o.amount) AS total\nFROM orders o JOIN products p ON o.product_id = p.id\nGROUP BY o.customer_id, p.category',
             columnMappings: [...], businessMeaning: '...', risks: [],
@@ -83,7 +87,55 @@ The core visualization. Renders CTEs, source tables, and the final output as nod
             sql: '...', columnMappings: [...], businessMeaning: '...',
             risks: ['Unnamed subquery with joins — consider extracting to a named CTE'],
             isSubquery: true } },
-      ],
+
+        // --- DML / PROCEDURE NODES ---
+
+        // Target table — written by INSERT...SELECT (DML terminal node)
+        { data: { id: 'analytics_customer_summary', label: 'analytics.customer_summary', type: 'target_table',
+            operation: 'INSERT',
+            purpose: 'Append daily customer spend snapshot into analytics summary table',
+            sql: null,  // target_table nodes use buildRelationPreview() instead of raw SQL
+            columnsOut: ['customer_id', 'total_spend', 'snapshot_date'],
+            businessMeaning: 'Materializes the daily spend roll-up; downstream dashboards read from this table',
+            risks: ['No idempotency guard — INSERT without MERGE/upsert means re-runs create duplicates'] } },
+
+        // Target table — written by MERGE (shows operation type)
+        { data: { id: 'dim_customers', label: 'warehouse.dim_customers', type: 'target_table',
+            operation: 'MERGE',
+            purpose: 'Upsert customer dimension: insert new, update changed, soft-delete removed',
+            sql: null,
+            columnsOut: ['customer_id', 'first_name', 'last_name', 'email', 'is_active', 'updated_at'],
+            businessMeaning: 'Slowly-changing dimension (SCD Type 1) for customer attributes',
+            mergeBranches: [
+              { condition: 'MATCHED AND source.updated_at > target.updated_at', action: 'UPDATE SET first_name, last_name, email, updated_at' },
+              { condition: 'NOT MATCHED BY TARGET', action: 'INSERT (customer_id, first_name, last_name, email, is_active, updated_at)' },
+              { condition: 'NOT MATCHED BY SOURCE', action: 'UPDATE SET is_active = FALSE' }
+            ],
+            risks: [] } },
+
+        // Target table — CREATE TABLE AS (DDL terminal node)
+        { data: { id: 'paid_customer_summary', label: 'paid_customer_summary', type: 'target_table',
+            operation: 'CREATE TABLE',
+            purpose: 'Materialize paid customer spend as a new table',
+            sql: null,
+            columnsOut: ['customer_id', 'total_spend', 'order_count'],
+            businessMeaning: 'Creates a persistent table from the CTE pipeline for downstream joins',
+            risks: ['Destructive write — CREATE TABLE fails if table already exists; use CREATE OR REPLACE for idempotency'] } },
+
+        // Guard query source — referenced by IF EXISTS in a procedure
+        { data: { id: 'staging_raw_orders', label: 'staging.raw_orders', type: 'source_table',
+            purpose: 'Staging table checked by guard query before INSERT',
+            sql: null,
+            columnsOut: ['order_id', 'customer_id', 'amount', 'load_date'],
+            businessMeaning: 'Raw orders landed by the ingestion pipeline; guard checks for today\'s load',
+            risks: [] } },
+      ].map((node) => ({
+        ...node,
+        data: {
+          ...node.data,
+          displayLabel: getDisplayNodeName(node.data),
+        },
+      })),
       edges: [
         // Normal solid edges — standard data flow
         { data: { source: 'orders', target: 'raw_orders' } },
@@ -101,6 +153,18 @@ The core visualization. Renders CTEs, source tables, and the final output as nod
 
         // WHERE IN / EXISTS — dashed, muted color, labeled with filter role
         { data: { source: 'vip_list', target: 'raw_orders', type: 'filter_dep', label: 'IN filter' } },
+
+        // --- DML / PROCEDURE EDGES ---
+
+        // Data flow into DML target — solid edge, same as any other data dependency
+        { data: { source: 'agg_by_cust', target: 'analytics_customer_summary' } },
+
+        // MERGE: source flows into target
+        { data: { source: 'staging_raw_orders', target: 'dim_customers' } },
+
+        // Control dependency — dashed terracotta, guard query controls whether write executes
+        // Used for IF EXISTS, WHILE EXISTS, or branch predicates in procedures
+        { data: { source: 'staging_raw_orders', target: 'analytics_customer_summary', type: 'control_dep', label: 'IF EXISTS guard' } },
       ]
     },
 
@@ -109,7 +173,7 @@ The core visualization. Renders CTEs, source tables, and the final output as nod
       {
         selector: 'node',
         style: {
-          'label': 'data(label)',
+          'label': 'data(displayLabel)',
           'text-valign': 'center',
           'text-halign': 'center',
           'color': '#fff',
@@ -149,6 +213,10 @@ The core visualization. Renders CTEs, source tables, and the final output as nod
       {
         selector: 'node[type="final_output"]',
         style: { 'background-color': '#7B6DAA' }
+      },
+      {
+        selector: 'node[type="target_table"]',
+        style: { 'background-color': '#B85C4B' }
       },
 
       // --- SELECTED STATE ---
@@ -225,6 +293,28 @@ The core visualization. Renders CTEs, source tables, and the final output as nod
           'label': 'data(label)',
           'font-size': '10px',
           'color': '#9E9790',
+          'text-background-opacity': 1,
+          'text-background-color': '#FAF7F2',
+          'text-background-padding': '2px',
+        }
+      },
+
+      // --- CONTROL DEPENDENCY edge (IF EXISTS / guarded write) ---
+      // Dashed terracotta — execution guard, not row-producing flow
+      {
+        selector: 'edge[type="control_dep"]',
+        style: {
+          'line-style': 'dashed',
+          'line-dash-pattern': [2, 6],
+          'line-color': '#B85C4B',
+          'target-arrow-color': '#B85C4B',
+          'target-arrow-shape': 'triangle',
+          'curve-style': 'bezier',
+          'arrow-scale': 1.0,
+          'opacity': 0.7,
+          'label': 'data(label)',
+          'font-size': '10px',
+          'color': '#B85C4B',
           'text-background-opacity': 1,
           'text-background-color': '#FAF7F2',
           'text-background-padding': '2px',
@@ -320,6 +410,8 @@ The detail panel that slides in from the right when a node is clicked. Uses a 3-
 2. **Columns (N)** — searchable column lineage table; N = output column count
 3. **Risks (N)** — shown only when risk flags exist; N = risk count
 
+If `nodeData.isSubquery` is `true`, the side-panel type badge must say `Source/Filter/Transform/Aggregate Subquery`, never `... CTE`.
+
 **HTML:**
 ```html
 <aside class="side-panel" id="side-panel">
@@ -330,6 +422,7 @@ The detail panel that slides in from the right when a node is clicked. Uses a 3-
     <div class="panel-header">
       <span class="node-type-badge" id="panel-type-badge">source_table</span>
       <h2 class="panel-node-name" id="panel-node-name">orders</h2>
+      <p class="panel-alias" id="panel-alias" style="display:none"></p>
       <p class="panel-purpose" id="panel-purpose">Raw orders table from production database</p>
     </div>
 
@@ -349,6 +442,15 @@ The detail panel that slides in from the right when a node is clicked. Uses a 3-
       <div class="panel-section">
         <h3 class="panel-section-title">💼 Business Meaning</h3>
         <p class="panel-business" id="panel-business"></p>
+      </div>
+      <!-- Operation badge — shown only for target_table nodes -->
+      <div class="panel-section" id="panel-operation-section" style="display:none">
+        <span class="operation-badge" id="panel-operation-badge"></span>
+      </div>
+      <!-- MERGE branches — shown only for MERGE target nodes with mergeBranches data -->
+      <div class="panel-section" id="panel-merge-section" style="display:none">
+        <h3 class="panel-section-title">🔀 MERGE Branches</h3>
+        <div id="panel-merge-branches"></div>
       </div>
       <div class="panel-section">
         <h3 class="panel-section-title">🔍 SQL</h3>
@@ -413,6 +515,12 @@ The detail panel that slides in from the right when a node is clicked. Uses a 3-
   color: var(--color-text-secondary);
   margin: 0;
   line-height: var(--leading-normal);
+}
+.panel-alias {
+  margin: 0 0 var(--space-2) 0;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--color-text-muted);
 }
 
 /* Tab navigation */
@@ -489,28 +597,110 @@ The detail panel that slides in from the right when a node is clicked. Uses a 3-
 
 **JS — open/close/tab switching:**
 ```javascript
+function buildRelationPreview(nodeData) {
+  const cols = nodeData.columnsOut || [];
+  const isTarget = nodeData.type === 'target_table';
+  const lines = [
+    isTarget ? `-- target table: ${nodeData.label}` : `-- source table: ${nodeData.label}`
+  ];
+
+  if (isTarget) {
+    lines.push(`-- operation: ${nodeData.operation || 'write'}`);
+  }
+
+  if (cols.length === 0) {
+    lines.push('-- columns: unknown');
+  } else {
+    lines.push('-- columns:');
+    cols.forEach(col => lines.push(`--   ${col}`));
+  }
+
+  return lines.join('\n');
+}
+
+function getDisplayNodeName(nodeData) {
+  return nodeData.label;
+}
+
+function getDisplayNodeType(nodeData) {
+  const prettyType = {
+    source_table: 'Source Table',
+    filter_cte: 'Filter CTE',
+    transform_cte: 'Transform CTE',
+    aggregate_cte: 'Aggregate CTE',
+    final_output: 'Final Output',
+    target_table: 'Target Table',
+  };
+  const baseType = prettyType[nodeData.type] || nodeData.type.replace(/_/g, ' ');
+  if (!nodeData.isSubquery) return baseType;
+  return baseType.replace(/\bCTE\b/i, 'Subquery');
+}
+
+function getHoverNodeType(nodeData) {
+  return getDisplayNodeType(nodeData);
+}
+
 function openSidePanel(nodeData) {
   const panel     = document.getElementById('side-panel');
   const container = document.getElementById('graph-container');
 
   // Type badge
   const badge = document.getElementById('panel-type-badge');
-  badge.textContent = nodeData.type.replace(/_/g, ' ');
+  badge.textContent = getDisplayNodeType(nodeData);
   badge.className = 'node-type-badge badge-' + nodeData.type;
 
   // Header
-  document.getElementById('panel-node-name').textContent = nodeData.label;
+  document.getElementById('panel-node-name').textContent = getDisplayNodeName(nodeData);
+  const aliasEl = document.getElementById('panel-alias');
+  if (nodeData.alias && nodeData.alias !== nodeData.label) {
+    aliasEl.textContent = `Alias: ${nodeData.alias}`;
+    aliasEl.style.display = '';
+  } else {
+    aliasEl.style.display = 'none';
+  }
   document.getElementById('panel-purpose').textContent   = nodeData.purpose;
   document.getElementById('panel-business').textContent  = nodeData.businessMeaning;
 
+  // Operation badge — shown only for target_table nodes
+  const opSection = document.getElementById('panel-operation-section');
+  const opBadge   = document.getElementById('panel-operation-badge');
+  if (nodeData.type === 'target_table' && nodeData.operation) {
+    opBadge.textContent = nodeData.operation;
+    opSection.style.display = '';
+  } else {
+    opSection.style.display = 'none';
+  }
+
+  // MERGE branches — shown only when mergeBranches data exists
+  const mergeSection = document.getElementById('panel-merge-section');
+  const mergeBranches = document.getElementById('panel-merge-branches');
+  if (nodeData.mergeBranches && nodeData.mergeBranches.length) {
+    mergeBranches.innerHTML = nodeData.mergeBranches.map(function(b) {
+      return '<div class="merge-branch">' +
+        '<div class="merge-branch-condition">' + b.condition + '</div>' +
+        '<div class="merge-branch-action">→ ' + b.action + '</div>' +
+      '</div>';
+    }).join('');
+    mergeSection.style.display = '';
+  } else {
+    mergeSection.style.display = 'none';
+  }
+
   // SQL
   document.getElementById('panel-sql').innerHTML =
-    highlightSQL(nodeData.sql || '-- no SQL (source table)');
+    highlightSQL(
+      (nodeData.type === 'source_table' || nodeData.type === 'target_table')
+        ? buildRelationPreview(nodeData)
+        : (nodeData.sql || '-- no SQL')
+    );
 
   // Column lineage
   const mapperContainer = document.getElementById('panel-col-mapper');
   document.getElementById('col-search').value = '';
-  if (nodeData.type === 'source_table') {
+  if (
+    nodeData.type === 'source_table' ||
+    (nodeData.type === 'target_table' && !(nodeData.columnMappings || []).length)
+  ) {
     const cols = nodeData.columnsOut || [];
     document.getElementById('tab-count-lineage').textContent = cols.length;
     mapperContainer.innerHTML = `<div class="col-source-list">${
@@ -653,6 +843,10 @@ Color key shown in the bottom-left corner of the graph, identifying each node ty
     <span class="legend-dot" style="background: var(--node-final)"></span>
     Final Output
   </div>
+  <div class="legend-item">
+    <span class="legend-dot" style="background: var(--node-target)"></span>
+    Target Table
+  </div>
   <!-- Edge type legend entries -->
   <div class="legend-item">
     <span class="legend-edge-dashed" style="border-color: #D4A843"></span>
@@ -661,6 +855,10 @@ Color key shown in the bottom-left corner of the graph, identifying each node ty
   <div class="legend-item">
     <span class="legend-edge-dashed" style="border-color: #9E9790"></span>
     Filter Dependency
+  </div>
+  <div class="legend-item">
+    <span class="legend-edge-dashed" style="border-color: #B85C4B"></span>
+    Control Dependency
   </div>
 </div>
 ```
@@ -1078,7 +1276,7 @@ document.body.appendChild(tooltip);
 cy.on('mouseover', 'node', function(evt) {
   const node = evt.target;
   const pos = evt.renderedPosition || evt.position;
-  tooltip.textContent = node.data('label') + ' (' + node.data('type').replace(/_/g, ' ') + ')';
+  tooltip.textContent = node.data('displayLabel') + ' (' + getHoverNodeType(node.data()) + ')';
   tooltip.style.left = (pos.x + 15) + 'px';
   tooltip.style.top = (pos.y + 75) + 'px';   // offset for header
   tooltip.classList.add('visible');
@@ -1194,4 +1392,41 @@ Small colored badge showing the node type in the side panel header.
 .badge-transform_cte   { background: var(--node-transform); }
 .badge-aggregate_cte   { background: var(--node-aggregate); }
 .badge-final_output    { background: var(--node-final); }
+.badge-target_table    { background: var(--node-target); }
+
+/* --- Operation badge for target_table nodes --- */
+.operation-badge {
+  display: inline-block;
+  padding: var(--space-1) var(--space-3);
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--node-target);
+  background: rgba(184, 92, 75, 0.1);
+  border: 1px solid rgba(184, 92, 75, 0.3);
+}
+
+/* --- MERGE branch display --- */
+.merge-branch {
+  padding: var(--space-3);
+  margin-bottom: var(--space-2);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface);
+  border-left: 3px solid var(--node-target);
+}
+.merge-branch-condition {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--color-text);
+  margin-bottom: var(--space-1);
+}
+.merge-branch-action {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--color-text-muted);
+}
 ```
