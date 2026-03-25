@@ -70,21 +70,9 @@ Real users will paste more than well-formed CTE chains. Do not fail hard when th
 - Only generate the full interactive HTML when the user explicitly asks for the artifact or the query still has enough complexity to benefit from a graph
 - **DML, DDL, and stored procedures always get the full HTML** even when the graph is small — a 3-node INSERT...SELECT pipeline or a 2-statement procedure still benefits from visual source→target flow
 
-**DML / DDL**
-- Treat DML and query-bearing DDL as first-class graphable SQL, not as fallback cases
-- For `INSERT ... SELECT`, `CREATE TABLE AS`, `CREATE VIEW AS`, `MERGE`, `UPDATE ... FROM`, `DELETE ... USING`, or similar statements, treat every read relation as a **source_table** and every written / defined relation as a **target_table**
-- Preserve the write operation on the target node (for example `INSERT`, `MERGE`, `UPDATE`, `DELETE`, `CREATE TABLE`, `CREATE VIEW`)
-- For schema-only DDL (`CREATE TABLE` without `AS`, `ALTER TABLE`, `DROP TABLE`, etc.), still create a `target_table` node and annotate the schema/object change even when there is no read-side lineage
-- If the same relation is both read and written in one statement or later in the same routine, preserve that dependency and flag the read/write coupling
+**DML / DDL** — treat as first-class graphable SQL, not fallback cases. Read relations become **source_table** nodes, written relations become **target_table** nodes. See [DML / DDL Terminals](#dml--ddl-terminals) in Gotchas for per-statement-type rules.
 
-**Stored procedures and control flow**
-- Detect `BEGIN`, `END`, `IF`, `LOOP`, `DECLARE`, `CASE` in procedural contexts, or dialect-specific procedure syntax
-- Treat stored procedures, scripts, and multi-statement routine bodies as supported inputs
-- Parse the routine name and executable SQL statements in order
-- Build a composite DAG across the statements: source relations stay **source_table** nodes, intermediate query steps stay CTE/subquery nodes, and written / defined relations become **target_table** nodes
-- Treat control flow (`IF`, `ELSE`, `CASE`, loops, exception blocks) as procedural annotations around the SQL statements rather than as a reason to drop the graph
-- If control flow contains guard queries such as `IF EXISTS (SELECT ...)`, preserve the referenced relations as source nodes and attach them to the guarded statement with a dashed `type:'control_dep'` edge or equivalent procedural annotation
-- Only fall back to partial extraction when the routine body is malformed or the dialect-specific procedure syntax is too opaque to recover safely
+**Stored procedures and control flow** — treat as supported inputs, not wrappers to skip. Build a composite DAG across statements with control flow as annotations. See [Procedures / Multi-Statement Routines](#procedures--multi-statement-routines) in Gotchas for detailed rules.
 
 **Unknown or dialect-specific constructs**
 - Preserve the raw SQL
@@ -287,21 +275,24 @@ When a CTE references another CTE inside a subquery or EXISTS clause, it's easy 
 
 ### DML / DDL Terminals
 
-Write statements should not be collapsed into a plain final `SELECT`.
+Write statements should not be collapsed into a plain final `SELECT`. Every read relation is a **source_table**, every written / defined relation is a **target_table** with its operation preserved.
 
-- `INSERT INTO target SELECT ...` → keep the full read-side graph, then terminate it at a `target_table` node for `target` with an `INSERT` operation
-- `CREATE TABLE target AS SELECT ...` / `CREATE VIEW target AS SELECT ...` → same pattern, but operation is `CREATE TABLE` / `CREATE VIEW`
+- `INSERT INTO target SELECT ...` → keep the full read-side graph, then terminate at a `target_table` node for `target` with `operation: 'INSERT'`
+- `CREATE TABLE target AS SELECT ...` / `CREATE VIEW target AS SELECT ...` → same pattern, `operation: 'CREATE TABLE'` / `'CREATE VIEW'`
 - `MERGE INTO target USING source ...` → keep `target` as a `target_table`, draw solid edges from all read-side sources, and populate `mergeBranches: [{ condition, action }]` on the target node data so the side panel renders each WHEN MATCHED / NOT MATCHED branch with its action (UPDATE SET, INSERT, DELETE)
 - `UPDATE target SET ... FROM source ...` / `DELETE FROM target USING source ...` → treat `target` as a `target_table`, preserve all read-side dependencies, and flag broad or missing predicates as destructive-write risks
+- Schema-only DDL (`CREATE TABLE` without `AS`, `ALTER TABLE`, `DROP TABLE`) → still create a `target_table` node and annotate the schema/object change even when there is no read-side lineage
 - If a statement both reads and writes the same table, preserve the relation name and add a read/write-coupling risk instead of inventing duplicate anonymous nodes
 
 ### Procedures / Multi-Statement Routines
 
-Procedures should be handled as ordered SQL programs, not rejected as wrappers.
+Procedures are ordered SQL programs — not wrappers to skip. Detect `BEGIN`, `END`, `IF`, `LOOP`, `DECLARE`, `CASE` in procedural contexts, or dialect-specific procedure syntax.
 
-- Parse each executable SQL statement in order and preserve statement boundaries in the annotation
+- Parse the routine name and each executable SQL statement in order; preserve statement boundaries in the annotation
+- Build a composite DAG: source relations stay **source_table** nodes, intermediate steps stay CTE/subquery nodes, written relations become **target_table** nodes
 - If a target relation written by one statement is read by a later statement, carry that dependency across the routine graph
-- Guard queries such as `IF EXISTS (...)`, `WHILE EXISTS (...)`, or branch predicates should create procedural annotations and may create dashed `type:'control_dep'` edges from the referenced source relation to the guarded write/query block
+- Treat control flow (`IF`, `ELSE`, `CASE`, loops, exception blocks) as procedural annotations around the SQL statements, not as a reason to drop the graph
+- Guard queries (`IF EXISTS (...)`, `WHILE EXISTS (...)`, branch predicates) → create dashed `type:'control_dep'` edges from the referenced source relation to the guarded write/query block
 - Only omit procedure sections when the dialect-specific syntax is too ambiguous to recover safely; otherwise explain the SQL inside them just like normal query blocks
 
 ### Subqueries — Full Decision Tree
@@ -393,12 +384,6 @@ Recursive CTEs (WITH RECURSIVE) reference themselves. Handle these by marking th
 
 ### UNION ALL CTEs
 CTEs that UNION ALL multiple branches should be annotated with each branch described separately. Show which source feeds each branch.
-
-### LATERAL Subqueries / Joins
-LATERAL subqueries can reference columns from relations that appear earlier in the same `FROM` clause. Visualize them as pseudo-nodes with a `LATERAL` badge. Draw solid edges from every table/CTE referenced inside the lateral subquery into the pseudo-node, a dashed `type:'correlated'` edge from the outer relation it depends on, and a solid edge from the pseudo-node to the parent node. Prefer the lateral alias as the node name.
-
-### PIVOT Transforms
-PIVOT reshapes row values into columns. Model PIVOT as a single `transform_cte` node between its input relation and the parent/final output, with a `PIVOT` badge. Preserve explicit generated columns in lineage when the pivot values are listed in SQL; otherwise annotate the node as a row-to-column reshape and add a risk flag for dynamic or data-dependent output schema.
 
 ### Cytoscape.js Layout Issues
 If the graph has many nodes (10+), dagre layout can get crowded. Set appropriate `rankSep` and `nodeSep` spacing. For very large graphs (20+ nodes), consider using `rankDir: 'TB'` (top-to-bottom) instead of `'LR'` (left-to-right), and enable the user to toggle between layouts.
