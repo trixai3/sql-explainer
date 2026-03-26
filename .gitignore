@@ -4,17 +4,4 @@ tests/skill-refine*
 __pycache__
 .claude/*
 .impeccable.md
-
-analysis_*.json
-analysis_*.md
-analysis_*.html
-analysis_*.png
-analysis_*.jpg
-analysis_*.jpeg
-analysis_*.gif
-analysis_*.svg
-analysis_*.pdf
-analysis_*.docx
-analysis_*.doc
-analysis_*.xls
 HANDOVER.md
