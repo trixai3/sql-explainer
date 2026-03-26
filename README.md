@@ -174,4 +174,4 @@ sql-explainer/
 
 ---
 
-Built with [Claude Code](https://claude.ai/code).
+Built by [Trish X](https://x.com/trixai333) with Claude Code, Codex and Gemini.
