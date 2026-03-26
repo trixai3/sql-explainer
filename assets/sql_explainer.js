@@ -74,6 +74,17 @@
   initPanelResizer();
   applyLaneLayout();
 
+  // Track actual header height so CSS offsets never get out of sync
+  (function () {
+    var header = document.querySelector(".summary-header");
+    if (!header || typeof ResizeObserver === "undefined") return;
+    function syncHeaderHeight() {
+      document.documentElement.style.setProperty("--header-h", header.offsetHeight + "px");
+    }
+    syncHeaderHeight();
+    new ResizeObserver(syncHeaderHeight).observe(header);
+  }());
+
   setTimeout(function () {
     cy.fit(40);
   }, 350);
@@ -188,27 +199,27 @@
           "text-halign": "center",
           color: "#fff",
           "font-family": '"JetBrains Mono", monospace',
-          "font-size": 12,
-          "font-weight": 500,
+          "font-size": 13,
+          "font-weight": 600,
           "text-wrap": "wrap",
-          "text-max-width": 140,
+          "text-max-width": 160,
           width: "label",
-          height: 42,
-          padding: 16,
+          height: 52,
+          padding: 22,
           shape: "roundrectangle",
           "border-width": 0,
           "text-outline-width": 0,
           "overlay-opacity": 0,
-          "transition-property": "border-width, border-color",
-          "transition-duration": "150ms",
+          "transition-property": "shadow-blur, shadow-opacity, border-width",
+          "transition-duration": "200ms",
         }
       },
-      { selector: 'node[type="source_table"]', style: { "background-color": "#2A7B9B" } },
-      { selector: 'node[type="filter_cte"]', style: { "background-color": "#2D8B55" } },
-      { selector: 'node[type="transform_cte"]', style: { "background-color": "#D4A843" } },
-      { selector: 'node[type="aggregate_cte"]', style: { "background-color": "#D97B3F" } },
-      { selector: 'node[type="final_output"]', style: { "background-color": "#7B6DAA" } },
-      { selector: 'node[type="target_table"]', style: { "background-color": "#B85C4B" } },
+      { selector: 'node[type="source_table"]',  style: { "background-color": "#0A6E97", shape: "barrel" } },
+      { selector: 'node[type="filter_cte"]',    style: { "background-color": "#1A7D3E" } },
+      { selector: 'node[type="transform_cte"]', style: { "background-color": "#B87E0D", shape: "tag" } },
+      { selector: 'node[type="aggregate_cte"]', style: { "background-color": "#C45E18", shape: "hexagon" } },
+      { selector: 'node[type="final_output"]',  style: { "background-color": "#5B47A6" } },
+      { selector: 'node[type="target_table"]',  style: { "background-color": "#A62B1F", shape: "cut-rectangle" } },
       {
         selector: "#ops-band-bg",
         style: {
@@ -237,8 +248,8 @@
           "curve-style": "bezier",
           "target-arrow-shape": "triangle",
           "arrow-scale": 1,
-          "line-color": "#B8B0A8",
-          "target-arrow-color": "#B8B0A8",
+          "line-color": "#A8A09A",
+          "target-arrow-color": "#A8A09A",
           "label": "data(label)",
           color: "#8B837B",
           "font-family": '"JetBrains Mono", monospace',
@@ -254,8 +265,8 @@
         selector: 'edge[type="correlated"]',
         style: {
           "line-style": "dashed",
-          "line-color": "#D4A843",
-          "target-arrow-color": "#D4A843",
+          "line-color": "#B87E0D",
+          "target-arrow-color": "#B87E0D",
         }
       },
       {
@@ -270,29 +281,50 @@
         selector: 'edge[type="control_dep"]',
         style: {
           "line-style": "dashed",
-          "line-color": "#B85C4B",
-          "target-arrow-color": "#B85C4B",
+          "line-color": "#A62B1F",
+          "target-arrow-color": "#A62B1F",
+        }
+      },
+      {
+        selector: ".hovered:not(.active-node)",
+        style: {
+          "shadow-blur": 14,
+          "shadow-opacity": 0.35,
+          "shadow-offset-x": 0,
+          "shadow-offset-y": 3,
+          "shadow-color": "#555555",
         }
       },
       {
         selector: ".active-node",
         style: {
           "border-width": 3,
-          "border-color": "#2C2A28",
+          "border-color": "rgba(255,255,255,0.85)",
+          "shadow-blur": 22,
+          "shadow-opacity": 0.6,
+          "shadow-offset-x": 0,
+          "shadow-offset-y": 0,
+          "shadow-color": "#888888",
         }
       },
+      { selector: '.active-node[type="source_table"]',  style: { "shadow-color": "#0A6E97" } },
+      { selector: '.active-node[type="filter_cte"]',    style: { "shadow-color": "#1A7D3E" } },
+      { selector: '.active-node[type="transform_cte"]', style: { "shadow-color": "#B87E0D" } },
+      { selector: '.active-node[type="aggregate_cte"]', style: { "shadow-color": "#C45E18" } },
+      { selector: '.active-node[type="final_output"]',  style: { "shadow-color": "#5B47A6" } },
+      { selector: '.active-node[type="target_table"]',  style: { "shadow-color": "#A62B1F" } },
       {
         selector: ".active-edge",
         style: {
           width: 3,
-          "line-color": "#2A7B9B",
-          "target-arrow-color": "#2A7B9B",
+          "line-color": "#0A6E97",
+          "target-arrow-color": "#0A6E97",
         }
       },
       {
         selector: ".dimmed",
         style: {
-          "opacity": 0.15,
+          "opacity": 0.12,
         }
       }
     ];
@@ -375,6 +407,7 @@
       if (event.target.id() === "ops-band-bg") {
         return;
       }
+      event.target.addClass("hovered");
       tooltip.textContent = event.target.data("displayLabel") + " (" + getHoverNodeType(event.target.data()) + ")";
       updateTooltipPosition(event.renderedPosition);
       tooltip.classList.add("visible");
@@ -387,7 +420,8 @@
       updateTooltipPosition(event.renderedPosition);
     });
 
-    cy.on("mouseout", "node", function () {
+    cy.on("mouseout", "node", function (event) {
+      event.target.removeClass("hovered");
       tooltip.classList.remove("visible");
     });
   }
@@ -658,6 +692,19 @@
     dom.sidePanel.classList.add("open");
     dom.graphContainer.classList.add("panel-open");
     syncGraphOffsetWithPanel();
+
+    // Stagger-reveal panel sections after panel begins sliding in
+    var revealEls = Array.prototype.slice.call(
+      dom.sidePanel.querySelectorAll(".panel-header, .panel-tabs, .panel-section")
+    );
+    revealEls.forEach(function (el) {
+      el.classList.remove("section-reveal");
+      void el.offsetWidth; // force reflow to restart animation
+    });
+    revealEls.forEach(function (el, i) {
+      el.style.animationDelay = (60 + i * 50) + "ms";
+      el.classList.add("section-reveal");
+    });
   }
 
   function closeSidePanel() {

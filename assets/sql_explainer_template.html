@@ -17,8 +17,8 @@ __INLINE_CSS__
 <body>
   <header class="summary-header">
     <div class="summary-left">
+      <span class="summary-logo" aria-hidden="true">⬡</span>
       <h1 class="summary-title" id="summary-title">SQL Explainer</h1>
-      <span class="summary-divider">|</span>
       <span class="summary-description" id="summary-desc">Interactive SQL flow explainer</span>
     </div>
     <div class="summary-right">
@@ -28,7 +28,7 @@ __INLINE_CSS__
       <span class="summary-stat">
         <span class="stat-number" id="stat-edges">0</span> edges
       </span>
-      <span class="summary-stat">
+      <span class="summary-stat summary-stat-risk">
         <span class="stat-number stat-warning" id="stat-risks">0</span> risks
       </span>
       <span class="summary-stat ops-indicator" id="ops-indicator" style="display:none">
@@ -67,6 +67,7 @@ __INLINE_CSS__
       <span class="legend-dot legend-target"></span>
       Target Table
     </div>
+    <div class="legend-group-sep" aria-hidden="true"></div>
     <div class="legend-item">
       <span class="legend-edge-dashed correlated-edge"></span>
       Correlated
