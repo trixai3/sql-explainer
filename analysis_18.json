@@ -1,0 +1,441 @@
+{
+  "metadata": {
+    "title": "refresh_customer_value_snapshot — Customer Value Snapshot Refresh Procedure",
+    "summary": "Stored procedure that builds a 90-day rolling customer value rollup from paid orders, stages it, merges into the snapshot table with hash-based change detection, enriches with lifecycle status via self-join, and writes an audit record for every execution outcome.",
+    "dialect": "snowflake",
+    "dialectConfidence": "declared",
+    "nodeCount": 16,
+    "edgeCount": 18,
+    "riskCount": 11,
+    "parseGaps": []
+  },
+  "nodes": [
+    {
+      "id": "guard_order_batches",
+      "label": "staging.order_batches (IF EXISTS guard)",
+      "type": "source_table",
+      "lane": "ops",
+      "what": "Checks whether a READY batch record exists for run_date in the order batches control table before allowing the procedure body to execute.",
+      "why": "Acts as the procedure's entry gate — prevents downstream writes when upstream ETL has not delivered a complete batch, making the pipeline safe to call idempotently on any schedule.",
+      "keyPoints": [],
+      "sql": null,
+      "columnsOut": ["batch_date", "load_status"],
+      "risks": [],
+      "operation": null,
+      "mergeBranches": null,
+      "alias": "b",
+      "isSubquery": false
+    },
+    {
+      "id": "src_orders",
+      "label": "sales.orders",
+      "type": "source_table",
+      "lane": "data",
+      "what": "Provides the base order-level fact rows including customer_id, order_date, order_total, and sales_channel for all paid orders.",
+      "why": "The canonical transactional order table is the unit-of-analysis anchor for computing per-customer revenue metrics; no meaningful rollup is possible without it.",
+      "keyPoints": [],
+      "sql": null,
+      "columnsOut": ["order_id", "customer_id", "order_date", "order_total", "sales_channel", "order_status"],
+      "risks": [],
+      "operation": null,
+      "mergeBranches": null,
+      "alias": "o",
+      "isSubquery": false
+    },
+    {
+      "id": "src_order_items",
+      "label": "sales.order_items",
+      "type": "source_table",
+      "lane": "data",
+      "what": "Provides line-item detail rows containing quantity and unit_price per order, which are not available on the order header.",
+      "why": "Item-level quantity and line revenue must be aggregated separately from order totals because a single order can contain multiple SKUs with different prices.",
+      "keyPoints": [],
+      "sql": null,
+      "columnsOut": ["order_id", "quantity", "unit_price"],
+      "risks": [],
+      "operation": null,
+      "mergeBranches": null,
+      "alias": "oi",
+      "isSubquery": false
+    },
+    {
+      "id": "src_payments",
+      "label": "finance.payments",
+      "type": "source_table",
+      "lane": "data",
+      "what": "Provides payment transaction rows including payment_type and payment_status, used to derive refund amounts and chargeback flags per order.",
+      "why": "Refund and chargeback signals live in the finance domain and cannot be derived from order or item tables, making this a mandatory join for risk-aware customer segmentation.",
+      "keyPoints": [],
+      "sql": null,
+      "columnsOut": ["order_id", "amount", "payment_type", "payment_status"],
+      "risks": [],
+      "operation": null,
+      "mergeBranches": null,
+      "alias": "p",
+      "isSubquery": false
+    },
+    {
+      "id": "src_customers",
+      "label": "analytics.customers",
+      "type": "source_table",
+      "lane": "data",
+      "what": "Provides the current customer_tier dimension attribute joined on customer_id to enrich the rollup output.",
+      "why": "Customer tier is a slowly-changing attribute managed in the customers dimension table and must be snapshotted at the time of each run to capture its current value alongside computed metrics.",
+      "keyPoints": [],
+      "sql": null,
+      "columnsOut": ["customer_id", "customer_tier"],
+      "risks": [],
+      "operation": null,
+      "mergeBranches": null,
+      "alias": "c",
+      "isSubquery": false
+    },
+    {
+      "id": "eligible_orders",
+      "label": "eligible_orders",
+      "type": "filter_cte",
+      "lane": "data",
+      "what": "Filters sales.orders to paid orders whose order_date falls within the 90-day window ending on run_date, projecting only the columns needed downstream.",
+      "why": "Isolating the date and status filter in a named CTE keeps the rolling-window predicate in one place and prevents it from being duplicated across the item and payment joins.",
+      "keyPoints": [
+        { "label": "Grain", "text": "One row per paid order within the 90-day window" },
+        { "label": "Filter", "text": "order_status = 'paid' AND order_date in [run_date-90, run_date+1)" },
+        { "label": "Note", "text": "Upper bound uses DATEADD('day', 1, :run_date) making the window inclusive of run_date itself" }
+      ],
+      "sql": "SELECT o.order_id, o.customer_id, o.order_date, o.order_total, o.sales_channel\nFROM sales.orders o\nWHERE o.order_status = 'paid'\n  AND o.order_date >= DATEADD('day', -90, :run_date)\n  AND o.order_date < DATEADD('day', 1, :run_date)",
+      "columnsOut": ["order_id", "customer_id", "order_date", "order_total", "sales_channel"],
+      "risks": [],
+      "operation": null,
+      "mergeBranches": null,
+      "alias": "eo",
+      "isSubquery": false
+    },
+    {
+      "id": "item_metrics",
+      "label": "item_metrics",
+      "type": "aggregate_cte",
+      "lane": "data",
+      "what": "Aggregates sales.order_items to produce total item quantity and total line revenue per order_id.",
+      "why": "Pre-aggregating item metrics to order grain before joining avoids row fan-out when multiple line items exist per order.",
+      "keyPoints": [
+        { "label": "Grain", "text": "One row per order_id after GROUP BY" },
+        { "label": "Aggregation", "text": "SUM(quantity) → item_quantity; SUM(quantity * unit_price) → line_revenue" }
+      ],
+      "sql": "SELECT\n  oi.order_id,\n  SUM(oi.quantity) AS item_quantity,\n  SUM(oi.quantity * oi.unit_price) AS line_revenue\nFROM sales.order_items oi\nGROUP BY oi.order_id",
+      "columnsOut": ["order_id", "item_quantity", "line_revenue"],
+      "risks": [
+        "Aggregates ALL of order_items — no filter on the 90-day window. The scan is broader than necessary; filtering happens only when joined to eligible_orders in customer_rollup.",
+        "line_revenue (quantity * unit_price) may diverge from order_total if discounts or taxes are applied at order level — no reconciliation check"
+      ],
+      "operation": null,
+      "mergeBranches": null,
+      "alias": "im",
+      "isSubquery": false
+    },
+    {
+      "id": "payment_metrics",
+      "label": "payment_metrics",
+      "type": "aggregate_cte",
+      "lane": "data",
+      "what": "Aggregates finance.payments per order to compute total refund amount and a binary chargeback indicator.",
+      "why": "Pre-aggregating payment signals to order grain mirrors the item_metrics pattern, keeping the final customer rollup join fan-out-free.",
+      "keyPoints": [
+        { "label": "Grain", "text": "One row per order_id after GROUP BY" },
+        { "label": "Aggregation", "text": "SUM of refund amounts where payment_type = 'refund'; MAX of chargeback flag (binary 0/1)" },
+        { "label": "Derived", "text": "has_chargeback uses MAX(CASE...) pattern — value is 1 if any payment row for the order is a chargeback" }
+      ],
+      "sql": "SELECT\n  p.order_id,\n  SUM(CASE WHEN p.payment_type = 'refund' THEN p.amount ELSE 0 END) AS refund_amount,\n  MAX(CASE WHEN p.payment_status = 'chargeback' THEN 1 ELSE 0 END) AS has_chargeback\nFROM finance.payments p\nGROUP BY p.order_id",
+      "columnsOut": ["order_id", "refund_amount", "has_chargeback"],
+      "risks": [
+        "Aggregates ALL payment history with no date filter — late refunds posted outside the 90-day window will be attributed to orders that fall within it, potentially overstating refund_amount_90d"
+      ],
+      "operation": null,
+      "mergeBranches": null,
+      "alias": "pm",
+      "isSubquery": false
+    },
+    {
+      "id": "customer_rollup",
+      "label": "customer_rollup",
+      "type": "aggregate_cte",
+      "lane": "data",
+      "what": "Joins eligible orders with pre-aggregated item and payment metrics, then groups by customer to produce 90-day behavioral metrics per customer.",
+      "why": "Collapsing order-grain signals to customer grain is the core aggregation step; separating it from the final SELECT allows loyalty_segment and record_hash derivations to reference named aliases cleanly.",
+      "keyPoints": [
+        { "label": "Grain", "text": "One row per customer_id" },
+        { "label": "Join", "text": "LEFT JOIN item_metrics and payment_metrics on order_id — unmatched orders produce NULL metrics, handled by COALESCE" },
+        { "label": "Aggregation", "text": "COUNT(DISTINCT order_id), SUM(order_total), SUM(item_quantity), SUM(refund_amount), MAX(has_chargeback), COUNT(DISTINCT sales_channel)" },
+        { "label": "Derived", "text": "MIN/MAX order_date capture first and last order dates within the 90-day window only, not the customer's all-time history" }
+      ],
+      "sql": "SELECT\n  eo.customer_id,\n  MIN(eo.order_date) AS first_order_date,\n  MAX(eo.order_date) AS last_order_date,\n  COUNT(DISTINCT eo.order_id) AS paid_orders_90d,\n  SUM(eo.order_total) AS gross_revenue_90d,\n  SUM(COALESCE(im.item_quantity, 0)) AS item_quantity_90d,\n  SUM(COALESCE(pm.refund_amount, 0)) AS refund_amount_90d,\n  MAX(COALESCE(pm.has_chargeback, 0)) AS has_chargeback,\n  COUNT(DISTINCT eo.sales_channel) AS active_channel_count\nFROM eligible_orders eo\nLEFT JOIN item_metrics im ON eo.order_id = im.order_id\nLEFT JOIN payment_metrics pm ON eo.order_id = pm.order_id\nGROUP BY eo.customer_id",
+      "columnsOut": ["customer_id", "first_order_date", "last_order_date", "paid_orders_90d", "gross_revenue_90d", "item_quantity_90d", "refund_amount_90d", "has_chargeback", "active_channel_count"],
+      "risks": [
+        "first_order_date and last_order_date reflect only the 90-day window, not the customer lifetime — column names may mislead consumers who assume all-time tenure"
+      ],
+      "operation": null,
+      "mergeBranches": null,
+      "alias": "cr",
+      "isSubquery": false
+    },
+    {
+      "id": "customer_value_rollup",
+      "label": "customer_value_rollup (TEMP TABLE)",
+      "type": "target_table",
+      "lane": "data",
+      "what": "Materializes the CTE pipeline output as a TEMP TABLE, joining customer_rollup with analytics.customers to add customer_tier, then derives loyalty_segment and record_hash at the final projection level.",
+      "why": "Materializing as a TEMP TABLE before staging decouples the expensive CTE computation from the subsequent DELETE+INSERT pattern, preventing re-execution of the CTE chain and enabling a row-count check before promotion.",
+      "keyPoints": [
+        { "label": "Grain", "text": "One row per customer_id for the given snapshot_date" },
+        { "label": "Join", "text": "INNER JOIN analytics.customers on customer_id — customers absent from the dimension table are silently excluded from the snapshot" },
+        { "label": "Derived", "text": "loyalty_segment: review > platinum (>=5000) > gold (>=1000) > active (>0) > inactive, evaluated against gross_revenue_90d" },
+        { "label": "Derived", "text": "record_hash: MD5 of customer_id|paid_orders_90d|gross_revenue_90d|refund_amount_90d|has_chargeback as pipe-delimited strings — drives change detection in the MERGE" }
+      ],
+      "sql": "CREATE OR REPLACE TEMP TABLE customer_value_rollup AS\nWITH eligible_orders AS (...),\nitem_metrics AS (...),\npayment_metrics AS (...),\ncustomer_rollup AS (...)\nSELECT\n  :run_date AS snapshot_date,\n  cr.customer_id,\n  c.customer_tier,\n  cr.first_order_date,\n  cr.last_order_date,\n  cr.paid_orders_90d,\n  cr.gross_revenue_90d,\n  cr.item_quantity_90d,\n  cr.refund_amount_90d,\n  cr.has_chargeback,\n  cr.active_channel_count,\n  CASE\n    WHEN cr.has_chargeback = 1 THEN 'review'\n    WHEN cr.gross_revenue_90d >= 5000 THEN 'platinum'\n    WHEN cr.gross_revenue_90d >= 1000 THEN 'gold'\n    WHEN cr.gross_revenue_90d > 0 THEN 'active'\n    ELSE 'inactive'\n  END AS loyalty_segment,\n  MD5(\n    TO_VARCHAR(cr.customer_id) || '|' ||\n    TO_VARCHAR(cr.paid_orders_90d) || '|' ||\n    TO_VARCHAR(cr.gross_revenue_90d) || '|' ||\n    TO_VARCHAR(cr.refund_amount_90d) || '|' ||\n    TO_VARCHAR(cr.has_chargeback)\n  ) AS record_hash\nFROM customer_rollup cr\nJOIN analytics.customers c ON cr.customer_id = c.customer_id",
+      "columnsOut": ["snapshot_date", "customer_id", "customer_tier", "first_order_date", "last_order_date", "paid_orders_90d", "gross_revenue_90d", "item_quantity_90d", "refund_amount_90d", "has_chargeback", "active_channel_count", "loyalty_segment", "record_hash"],
+      "risks": [
+        "INNER JOIN to analytics.customers silently drops customers missing from the dimension — no warning or count emitted for excluded rows",
+        "record_hash excludes customer_tier, loyalty_segment, active_channel_count, and item_quantity_90d — changes to those fields will not trigger a MERGE UPDATE",
+        "MD5 hash of pipe-delimited string concatenation can produce false positives if field values contain '|'"
+      ],
+      "operation": "CREATE TABLE",
+      "mergeBranches": null,
+      "alias": null,
+      "isSubquery": false
+    },
+    {
+      "id": "delete_snapshot_stage",
+      "label": "analytics.customer_value_snapshot_stage (DELETE)",
+      "type": "target_table",
+      "lane": "data",
+      "what": "Deletes all rows from the staging table where snapshot_date equals run_date, clearing any prior run's staged data before re-insertion.",
+      "why": "Ensures the staging table holds exactly one version of the run_date snapshot at any time, making the subsequent INSERT idempotent on retry without requiring a MERGE or UPSERT on the stage.",
+      "keyPoints": [
+        { "label": "Grain", "text": "Deletes all rows for snapshot_date = :run_date; rows for other dates are unaffected" },
+        { "label": "Filter", "text": "WHERE snapshot_date = :run_date — scoped delete, other snapshot dates are unaffected" }
+      ],
+      "sql": "DELETE FROM analytics.customer_value_snapshot_stage\nWHERE snapshot_date = :run_date",
+      "columnsOut": [],
+      "risks": [
+        "DELETE + INSERT is not atomic relative to concurrent readers — a window exists between delete and insert commit where run_date data is absent from the stage table"
+      ],
+      "operation": "DELETE",
+      "mergeBranches": null,
+      "alias": null,
+      "isSubquery": false
+    },
+    {
+      "id": "insert_snapshot_stage",
+      "label": "analytics.customer_value_snapshot_stage (INSERT)",
+      "type": "target_table",
+      "lane": "data",
+      "what": "Inserts all rows from the customer_value_rollup temp table into the staging table, appending CURRENT_TIMESTAMP() as created_at.",
+      "why": "The staging table acts as a validated buffer between the heavy CTE computation and the production MERGE, allowing row-count verification before promotion and simplifying rollback scope.",
+      "keyPoints": [
+        { "label": "Grain", "text": "One row per customer_id for snapshot_date, same grain as customer_value_rollup" },
+        { "label": "Derived", "text": "created_at is set to CURRENT_TIMESTAMP() at insert time, not inherited from the temp table" }
+      ],
+      "sql": "INSERT INTO analytics.customer_value_snapshot_stage (\n  snapshot_date, customer_id, customer_tier, first_order_date, last_order_date,\n  paid_orders_90d, gross_revenue_90d, item_quantity_90d, refund_amount_90d,\n  has_chargeback, active_channel_count, loyalty_segment, record_hash, created_at\n)\nSELECT\n  snapshot_date, customer_id, customer_tier, first_order_date, last_order_date,\n  paid_orders_90d, gross_revenue_90d, item_quantity_90d, refund_amount_90d,\n  has_chargeback, active_channel_count, loyalty_segment, record_hash,\n  CURRENT_TIMESTAMP()\nFROM customer_value_rollup",
+      "columnsOut": ["snapshot_date", "customer_id", "customer_tier", "first_order_date", "last_order_date", "paid_orders_90d", "gross_revenue_90d", "item_quantity_90d", "refund_amount_90d", "has_chargeback", "active_channel_count", "loyalty_segment", "record_hash", "created_at"],
+      "risks": [],
+      "operation": "INSERT",
+      "mergeBranches": null,
+      "alias": null,
+      "isSubquery": false
+    },
+    {
+      "id": "count_staged_rows",
+      "label": "staged_row_count capture",
+      "type": "final_output",
+      "lane": "ops",
+      "what": "Counts rows in analytics.customer_value_snapshot_stage for run_date and captures the result into the :staged_row_count procedure variable.",
+      "why": "Provides a pre-merge row count for the audit log, enabling downstream consumers to distinguish between zero-output runs and skipped runs without inspecting the stage table directly.",
+      "keyPoints": [],
+      "sql": "SELECT COUNT(*)\nINTO :staged_row_count\nFROM analytics.customer_value_snapshot_stage\nWHERE snapshot_date = :run_date",
+      "columnsOut": ["staged_row_count"],
+      "risks": [],
+      "operation": null,
+      "mergeBranches": null,
+      "alias": null,
+      "isSubquery": false
+    },
+    {
+      "id": "merge_snapshot",
+      "label": "analytics.customer_value_snapshot (MERGE)",
+      "type": "target_table",
+      "lane": "data",
+      "what": "Merges staged rows into the production snapshot table, updating changed rows (by record_hash comparison) and inserting new ones.",
+      "why": "The MERGE pattern promotes only changed or new records from stage to production, avoiding full-table replacement and preserving the history of unchanged rows with their original created_at timestamps.",
+      "keyPoints": [
+        { "label": "Grain", "text": "One row per (snapshot_date, customer_id) in the target table" },
+        { "label": "Join", "text": "Match key: tgt.snapshot_date = src.snapshot_date AND tgt.customer_id = src.customer_id" },
+        { "label": "Filter", "text": "WHEN MATCHED condition: NVL(tgt.record_hash, '') <> src.record_hash — rows with unchanged hash are silently skipped" }
+      ],
+      "sql": "MERGE INTO analytics.customer_value_snapshot AS tgt\nUSING (\n  SELECT snapshot_date, customer_id, customer_tier, first_order_date, last_order_date,\n         paid_orders_90d, gross_revenue_90d, item_quantity_90d, refund_amount_90d,\n         has_chargeback, active_channel_count, loyalty_segment, record_hash\n  FROM analytics.customer_value_snapshot_stage\n  WHERE snapshot_date = :run_date\n) AS src\n  ON tgt.snapshot_date = src.snapshot_date AND tgt.customer_id = src.customer_id\nWHEN MATCHED AND NVL(tgt.record_hash, '') <> src.record_hash THEN\n  UPDATE SET customer_tier = src.customer_tier, ..., updated_at = CURRENT_TIMESTAMP()\nWHEN NOT MATCHED THEN\n  INSERT (...) VALUES (...)",
+      "columnsOut": ["snapshot_date", "customer_id", "customer_tier", "first_order_date", "last_order_date", "paid_orders_90d", "gross_revenue_90d", "item_quantity_90d", "refund_amount_90d", "has_chargeback", "active_channel_count", "loyalty_segment", "record_hash", "created_at", "updated_at"],
+      "risks": [
+        "MERGE source does not assert uniqueness of (snapshot_date, customer_id) in the stage — duplicate rows would cause a non-deterministic MERGE error in Snowflake"
+      ],
+      "operation": "MERGE",
+      "mergeBranches": [
+        { "condition": "MATCHED AND NVL(tgt.record_hash, '') <> src.record_hash", "action": "UPDATE SET all metric columns + updated_at = CURRENT_TIMESTAMP()" },
+        { "condition": "NOT MATCHED", "action": "INSERT all columns with created_at = CURRENT_TIMESTAMP() and updated_at = CURRENT_TIMESTAMP()" }
+      ],
+      "alias": "tgt",
+      "isSubquery": false
+    },
+    {
+      "id": "update_lifecycle_status",
+      "label": "analytics.customer_value_snapshot (UPDATE lifecycle_status)",
+      "type": "target_table",
+      "lane": "data",
+      "what": "Updates lifecycle_status on just-merged rows by self-joining the snapshot table to compare run_date metrics against the snapshot 30 days prior.",
+      "why": "Lifecycle classification requires comparing two point-in-time snapshots and can only be computed after the current snapshot row exists, necessitating a post-MERGE UPDATE rather than inline derivation.",
+      "keyPoints": [
+        { "label": "Grain", "text": "Rows where snapshot_date = :run_date; one update per customer matched to the prior period" },
+        { "label": "Join", "text": "Self-join on customer_id between run_date and run_date-30 — customers without a prior-period row receive no lifecycle_status update" },
+        { "label": "Derived", "text": "lifecycle_status: 'churned' if gross_revenue_90d went to 0 from positive; 'growing' if current >= prior; 'contracting' otherwise" }
+      ],
+      "sql": "UPDATE analytics.customer_value_snapshot AS tgt\nSET\n  lifecycle_status = CASE\n    WHEN tgt.gross_revenue_90d = 0 AND prev.gross_revenue_90d > 0 THEN 'churned'\n    WHEN tgt.gross_revenue_90d >= prev.gross_revenue_90d THEN 'growing'\n    ELSE 'contracting'\n  END,\n  updated_at = CURRENT_TIMESTAMP()\nFROM analytics.customer_value_snapshot AS prev\nWHERE tgt.snapshot_date = :run_date\n  AND prev.snapshot_date = DATEADD('day', -30, :run_date)\n  AND tgt.customer_id = prev.customer_id",
+      "columnsOut": ["lifecycle_status", "updated_at"],
+      "risks": [
+        "Read/write coupling — analytics.customer_value_snapshot is both the UPDATE target and the FROM source; Snowflake reads the consistent pre-update state of prev, but this is non-obvious and must be verified if the logic is ported to another engine",
+        "Customers with no prior-period snapshot (new customers or a gap > 30 days) receive no lifecycle_status update — the field remains NULL or retains its prior value with no flag or fallback"
+      ],
+      "operation": "UPDATE",
+      "mergeBranches": null,
+      "alias": "tgt",
+      "isSubquery": false
+    },
+    {
+      "id": "audit_log",
+      "label": "ops.pipeline_audit (INSERT)",
+      "type": "target_table",
+      "lane": "ops",
+      "what": "Inserts a single audit row recording the pipeline name, run_date, final status (success/skipped/failed), staged and merged row counts, and a human-readable notes string.",
+      "why": "Centralizes execution observability in the audit table so pipeline monitoring, alerting, and lineage tools can track every run outcome without querying production data tables.",
+      "keyPoints": [
+        { "label": "Grain", "text": "One row per procedure execution per status branch (success, skipped, or failed)" },
+        { "label": "Note", "text": "Written in three branches: success path (with counts), ELSE skip path (counts = 0), and EXCEPTION handler (partial counts from before the failure)" }
+      ],
+      "sql": "INSERT INTO ops.pipeline_audit (\n  pipeline_name, run_date, status, staged_row_count, merged_row_count, notes, recorded_at\n)\nVALUES (\n  'refresh_customer_value_snapshot', :run_date, 'success',\n  :staged_row_count, :merged_row_count,\n  'Customer value snapshot refreshed from paid-order history', CURRENT_TIMESTAMP()\n)",
+      "columnsOut": ["pipeline_name", "run_date", "status", "staged_row_count", "merged_row_count", "notes", "recorded_at"],
+      "risks": [
+        "On EXCEPTION path: staged_row_count and merged_row_count reflect whatever was captured before the failure — may be 0 or partial, potentially misleading monitoring dashboards"
+      ],
+      "operation": "INSERT",
+      "mergeBranches": null,
+      "alias": null,
+      "isSubquery": false
+    }
+  ],
+  "edges": [
+    {
+      "source": "guard_order_batches",
+      "target": "eligible_orders",
+      "type": "control_dep",
+      "label": "IF EXISTS gate"
+    },
+    {
+      "source": "src_orders",
+      "target": "eligible_orders",
+      "type": null,
+      "label": null
+    },
+    {
+      "source": "src_order_items",
+      "target": "item_metrics",
+      "type": null,
+      "label": null
+    },
+    {
+      "source": "src_payments",
+      "target": "payment_metrics",
+      "type": null,
+      "label": null
+    },
+    {
+      "source": "eligible_orders",
+      "target": "customer_rollup",
+      "type": null,
+      "label": null
+    },
+    {
+      "source": "item_metrics",
+      "target": "customer_rollup",
+      "type": null,
+      "label": "LEFT JOIN"
+    },
+    {
+      "source": "payment_metrics",
+      "target": "customer_rollup",
+      "type": null,
+      "label": "LEFT JOIN"
+    },
+    {
+      "source": "customer_rollup",
+      "target": "customer_value_rollup",
+      "type": null,
+      "label": null
+    },
+    {
+      "source": "src_customers",
+      "target": "customer_value_rollup",
+      "type": null,
+      "label": "INNER JOIN"
+    },
+    {
+      "source": "customer_value_rollup",
+      "target": "delete_snapshot_stage",
+      "type": "control_dep",
+      "label": "preceded by"
+    },
+    {
+      "source": "delete_snapshot_stage",
+      "target": "insert_snapshot_stage",
+      "type": "control_dep",
+      "label": "then INSERT"
+    },
+    {
+      "source": "customer_value_rollup",
+      "target": "insert_snapshot_stage",
+      "type": null,
+      "label": null
+    },
+    {
+      "source": "insert_snapshot_stage",
+      "target": "count_staged_rows",
+      "type": "control_dep",
+      "label": "count after insert"
+    },
+    {
+      "source": "insert_snapshot_stage",
+      "target": "merge_snapshot",
+      "type": null,
+      "label": null
+    },
+    {
+      "source": "merge_snapshot",
+      "target": "update_lifecycle_status",
+      "type": "control_dep",
+      "label": "post-merge UPDATE"
+    },
+    {
+      "source": "count_staged_rows",
+      "target": "audit_log",
+      "type": "control_dep",
+      "label": "staged_row_count"
+    },
+    {
+      "source": "merge_snapshot",
+      "target": "audit_log",
+      "type": "control_dep",
+      "label": "merged_row_count"
+    },
+    {
+      "source": "guard_order_batches",
+      "target": "audit_log",
+      "type": "control_dep",
+      "label": "skip/fail branch"
+    }
+  ]
+}

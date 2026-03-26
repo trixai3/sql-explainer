@@ -1,0 +1,77 @@
+{
+  "metadata": {
+    "title": "Customer Spend Pipeline",
+    "summary": "Ranks customers by completed-order lifetime spend"
+  },
+  "nodes": [
+    {
+      "id": "orders",
+      "label": "orders",
+      "type": "source_table",
+      "lane": "data",
+      "what": "Raw orders table",
+      "why": "Source of order facts",
+      "columnsOut": ["order_id", "customer_id", "amount", "status"],
+      "risks": []
+    },
+    {
+      "id": "raw_orders",
+      "label": "raw_orders",
+      "type": "filter_cte",
+      "lane": "data",
+      "what": "Keeps completed orders",
+      "why": "Filters the base fact table to billable orders",
+      "keyPoints": [
+        { "label": "Grain", "text": "One row per order_id" },
+        { "label": "Filter", "text": "WHERE status = 'completed'" }
+      ],
+      "sql": "SELECT * FROM orders WHERE status = 'completed'",
+      "columnMappings": [
+        { "inputs": ["order_id"], "transform": null, "output": "order_id" },
+        { "inputs": ["customer_id"], "transform": null, "output": "customer_id" },
+        { "inputs": ["amount"], "transform": null, "output": "amount" }
+      ],
+      "risks": []
+    },
+    {
+      "id": "customer_totals",
+      "label": "customer_totals",
+      "type": "aggregate_cte",
+      "lane": "data",
+      "what": "Aggregates spend per customer",
+      "why": "Produces the customer metric used downstream",
+      "keyPoints": [
+        { "label": "Grain", "text": "One row per customer_id" },
+        { "label": "Aggregation", "text": "SUM(amount) per customer" }
+      ],
+      "sql": "SELECT customer_id, SUM(amount) AS total_spend FROM raw_orders GROUP BY customer_id",
+      "columnMappings": [
+        { "inputs": ["customer_id"], "transform": null, "output": "customer_id" },
+        { "inputs": ["amount"], "transform": "SUM(amount)", "output": "total_spend", "reason": "Lifetime completed-order spend" }
+      ],
+      "risks": ["NULL propagation through SUM without COALESCE"]
+    },
+    {
+      "id": "final",
+      "label": "Final Output",
+      "type": "final_output",
+      "lane": "data",
+      "what": "Returns ranked customer spend",
+      "why": "Terminal report for analysts",
+      "keyPoints": [
+        { "label": "Grain", "text": "One row per customer_id" }
+      ],
+      "sql": "SELECT * FROM customer_totals ORDER BY total_spend DESC",
+      "columnMappings": [
+        { "inputs": ["customer_id"], "transform": null, "output": "customer_id" },
+        { "inputs": ["total_spend"], "transform": null, "output": "total_spend" }
+      ],
+      "risks": []
+    }
+  ],
+  "edges": [
+    { "source": "orders", "target": "raw_orders" },
+    { "source": "raw_orders", "target": "customer_totals" },
+    { "source": "customer_totals", "target": "final" }
+  ]
+}

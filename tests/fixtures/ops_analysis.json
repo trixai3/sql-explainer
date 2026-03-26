@@ -1,0 +1,62 @@
+{
+  "metadata": {
+    "title": "Refresh Daily Customer Summary",
+    "summary": "Loads customer summaries and tracks audit status"
+  },
+  "nodes": [
+    {
+      "id": "staging_raw_orders",
+      "label": "staging.raw_orders",
+      "type": "source_table",
+      "lane": "data",
+      "what": "Staged order rows for the current load",
+      "why": "Primary source for the daily summary refresh",
+      "columnsOut": ["order_id", "customer_id", "amount", "load_date"],
+      "risks": []
+    },
+    {
+      "id": "daily_customer_totals",
+      "label": "daily_customer_totals",
+      "type": "aggregate_cte",
+      "lane": "data",
+      "what": "Aggregates daily order totals per customer",
+      "why": "Creates the dataset written to the summary table",
+      "keyPoints": [
+        { "label": "Grain", "text": "One row per customer_id" },
+        { "label": "Aggregation", "text": "SUM(amount) for the current load date" }
+      ],
+      "sql": "SELECT customer_id, SUM(amount) AS total_amount FROM staging.raw_orders GROUP BY customer_id",
+      "columnMappings": [
+        { "inputs": ["customer_id"], "transform": null, "output": "customer_id" },
+        { "inputs": ["amount"], "transform": "SUM(amount)", "output": "total_amount" }
+      ],
+      "risks": []
+    },
+    {
+      "id": "analytics_customer_summary",
+      "label": "analytics.customer_summary",
+      "type": "target_table",
+      "lane": "data",
+      "operation": "INSERT",
+      "what": "Appends the current daily summary rows",
+      "why": "Materializes the data for dashboards",
+      "columnsOut": ["customer_id", "total_amount", "snapshot_date"],
+      "risks": ["No idempotency guard — re-runs create duplicates"]
+    },
+    {
+      "id": "audit_guard",
+      "label": "audit_guard",
+      "type": "final_output",
+      "lane": "ops",
+      "what": "Checks whether the pipeline should run",
+      "why": "Prevents duplicate operational execution",
+      "sql": "SELECT 1 FROM ops.pipeline_audit WHERE run_date = CURRENT_DATE",
+      "risks": []
+    }
+  ],
+  "edges": [
+    { "source": "staging_raw_orders", "target": "daily_customer_totals" },
+    { "source": "daily_customer_totals", "target": "analytics_customer_summary" },
+    { "source": "audit_guard", "target": "analytics_customer_summary", "type": "control_dep", "label": "IF NOT EXISTS guard" }
+  ]
+}

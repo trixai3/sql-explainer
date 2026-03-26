@@ -62,32 +62,37 @@ The analyzer returns structured JSON with `metadata`, `nodes[]`, and `edges[]`. 
 
 ### Step 2: Build the HTML
 
-Generate a single HTML file with embedded CSS and JavaScript using the analysis JSON. Read these references for implementation patterns:
+Use the deterministic renderer instead of composing the HTML app from prompt text.
 
-- **`references/design-system.md`** — CSS custom properties, color palette, typography scale, spacing, shadows, animations, layout tokens
-- **`references/interactive-elements.md`** — Cytoscape.js DAG, side panel, node type legend, risk badges, summary header, SQL code blocks, column lineage table, key points rendering
-- **`references/sql-syntax-highlighting.md`** — CSS classes and colors for SQL syntax tokens
+**Runtime path:**
 
-**Build order:**
+1. Save the analysis JSON to a file, or pipe it directly to the renderer.
+2. Run:
 
-1. **HTML shell** — page structure with graph container (left/main area), side panel (right, initially collapsed), and graph controls. Include Cytoscape.js from CDN, Google Fonts link, all CSS, a summary header, and a `Show Ops` control whenever `lane: 'ops'` nodes exist.
+   ```bash
+   python3 scripts/render_sql_explainer.py --input analysis.json --output sql_explain_<timestamp>.html
+   ```
 
-2. **Cytoscape.js DAG** — render the primary graph from `lane: 'data'` nodes first. Use the `dagre` layout (hierarchical, left-to-right or top-to-bottom). Color nodes by type. Style edges by type (solid for data-flow, dashed for correlated/filter_dep/control_dep). If `lane: 'ops'` nodes exist:
-   - Default first view shows only data-lane nodes and edges so the graph reads as `main path only`
-   - Render a `Show Ops (N)` toggle only when ops nodes exist
-   - Expanded mode reveals all nodes and edges, but layouts data-lane and ops-lane subsets independently
-   - In expanded mode, call the `dagre` library directly (not `cytoscape-dagre`) to run two passes, then shift the ops band below data for `LR` or to the right for `TB`
-   - Add a labeled Cytoscape background rectangle behind the ops band, and keep cross-lane edges visible without letting them influence the dagre ranking
+   Or, if piping from stdin:
 
-3. **Side panel** — clicking any node opens a tabbed side panel with data from that node's JSON. Three tabs:
-   - **Overview & SQL**: type badge, What (data logic), Why (business meaning), key points (rendered as label chips), operation badge (for target nodes), MERGE branches (for MERGE nodes), full syntax-highlighted SQL
-   - **Columns (N)**: searchable column lineage table from `columnMappings` or `columnsOut`
-   - **Risks (N)**: risk flag badges from `risks[]` — tab only appears when risks exist
-   The panel has a drag handle on its left edge. Clicking the graph background closes the panel.
+   ```bash
+   python3 scripts/render_sql_explainer.py --input - --output sql_explain_<timestamp>.html
+   ```
 
-4. **Summary header** — from `metadata`: title, summary one-liner, node/edge/risk counts, and, when relevant, an ops indicator such as `main path only` / `ops expanded`.
+3. The renderer already owns:
+   - the HTML shell
+   - Cytoscape graph setup
+   - dual-lane `data` / `ops` rendering
+   - side panel tabs
+   - risk rendering
+   - SQL syntax highlighting
+   - responsive layout and graph controls
 
-5. **Polish** — transitions, responsive layout (panel below graph on mobile), keyboard navigation (Escape to close panel), subtle animations.
+**Important:** During normal skill execution, do not reconstruct the UI from prose instructions. Treat the renderer assets and script as the source of truth:
+- `scripts/render_sql_explainer.py`
+- `assets/sql_explainer_template.html`
+- `assets/sql_explainer.css`
+- `assets/sql_explainer.js`
 
 **Critical implementation rules:**
 - The output must be a single HTML file. By default it may load Google Fonts and graph libraries from CDNs.
@@ -137,10 +142,6 @@ For stored procedures, the main question is usually: "How does data move from so
 
 The side panel shows the exact SQL for each node — unmodified, syntax-highlighted. Below the SQL, show the plain-English annotation. Never modify or trim the SQL.
 
-### Columns Are the Data Contract
-
-For each node, showing "columns in" and "columns out" is essential — it's the implicit interface between CTEs, and the write contract for target tables. For DML targets, the columns show what's being written and from where.
-
 ### One Node, One Responsibility
 
 Help the user see each node — whether a CTE, a statement in a procedure, or a write target — as a self-contained unit with a single job. The annotation should make each node understandable in isolation, while the graph shows how they compose.
@@ -149,7 +150,7 @@ Help the user see each node — whether a CTE, a statement in a procedure, or a 
 
 ## Design Identity
 
-The visual design should feel like a **modern data engineering tool** — clean, professional, and confidence-inspiring. Read `references/design-system.md` for the full token system.
+The visual design should feel like a **modern data engineering tool** — clean, professional, and confidence-inspiring. The renderer assets already encode the design system, interaction patterns, and syntax highlighting.
 
 - **Teal accent** (`#2A7B9B`) — analytical, professional, data-native
 - **Warm backgrounds**: off-white with subtle warmth, not cold clinical white
@@ -162,8 +163,8 @@ The visual design should feel like a **modern data engineering tool** — clean,
 
 ## Rendering Gotchas
 
-### Cytoscape.js Layout Issues
-If the graph has many nodes (10+), dagre layout can get crowded. Set appropriate `rankSep` and `nodeSep` spacing. For very large graphs (20+ nodes), consider using `rankDir: 'TB'` (top-to-bottom) instead of `'LR'` (left-to-right), and enable the user to toggle between layouts.
+### Renderer Ownership
+If the user wants the standard HTML artifact, prefer the renderer script over hand-authoring HTML. Only inspect or modify renderer assets when the user asks for a new visual feature, a bug fix, or a new output mode such as offline bundling.
 
-### Side Panel Z-Index
-The side panel must sit above the graph canvas. Use `z-index: 100` on the panel and ensure click events on the panel don't propagate to the graph (stop propagation).
+### Offline Mode
+The current renderer path assumes CDN-hosted graph libraries and Google Fonts. If the user explicitly asks for offline mode, update the renderer assets or script rather than rebuilding the output ad hoc in the prompt.
