@@ -6,6 +6,7 @@ Implementation patterns for every interactive element type used in SQL Explainer
 - [Interactive Elements Reference](#interactive-elements-reference)
   - [Table of Contents](#table-of-contents)
   - [Cytoscape.js DAG Graph](#cytoscapejs-dag-graph)
+  - [Dual-Lane DAG (Data / Ops)](#dual-lane-dag-data--ops)
   - [Side Panel (Tabbed)](#side-panel-tabbed)
   - [Resizable Side Panel](#resizable-side-panel)
   - [Node Type Legend](#node-type-legend)
@@ -464,6 +465,386 @@ The core visualization. Renders CTEs, source tables, and the final output as nod
   // Expose cy for layout toggle
   window._cy = cy;
 })();
+```
+
+---
+
+## Dual-Lane DAG (Data / Ops)
+
+When the analyzer tags nodes with `lane: 'data'` or `lane: 'ops'`, the graph supports two rendering modes. **Data-only** (default) shows only the main business pipeline. **Expanded** reveals both lanes as independently laid-out bands with cross-lane edges connecting them.
+
+### State & Initialization
+
+```javascript
+// --- Lane state ---
+let opsMode = 'data-only';   // 'data-only' | 'expanded'
+let currentRankDir = 'LR';
+
+// Detect ops nodes from analysis JSON
+const opsNodeCount = analysisData.nodes.filter(n => n.lane === 'ops').length;
+const hasOps = opsNodeCount > 0;
+
+// Conditionally add the ops background element to the Cytoscape elements array
+if (hasOps) {
+  elements.nodes.push({
+    data: {
+      id: 'ops-band-bg',
+      label: 'Ops / Run Control',
+      type: 'ops_band_bg',
+      lane: 'ops',
+    }
+  });
+}
+
+// After cy.ready():
+if (hasOps) {
+  document.getElementById('ops-toggle').style.display = '';
+  document.getElementById('ops-toggle-count').textContent = opsNodeCount;
+}
+applyLaneLayout();
+```
+
+### Show Ops Toggle
+
+Only rendered when ops nodes exist. Placed inside `.layout-controls` alongside the LR / TB / Fit buttons.
+
+**HTML:**
+```html
+<button class="layout-btn ops-toggle" id="ops-toggle" onclick="toggleOps()" title="Toggle operational nodes" style="display:none">
+  <span class="ops-toggle-icon">⚙</span> Ops <span class="ops-toggle-count" id="ops-toggle-count">0</span>
+</button>
+```
+
+**CSS:**
+```css
+.ops-toggle {
+  width: auto;
+  padding: 0 10px;
+  gap: 4px;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+.ops-toggle.active {
+  background: var(--color-accent);
+  color: #fff;
+  border-color: var(--color-accent);
+}
+.ops-toggle-icon { font-style: normal; }
+.ops-toggle-count {
+  display: inline-block;
+  padding: 0 5px;
+  border-radius: var(--radius-full);
+  background: rgba(0, 0, 0, 0.1);
+  font-size: 10px;
+}
+.ops-toggle.active .ops-toggle-count {
+  background: rgba(255, 255, 255, 0.25);
+}
+```
+
+**JS:**
+```javascript
+function toggleOps() {
+  opsMode = opsMode === 'data-only' ? 'expanded' : 'data-only';
+
+  const btn = document.getElementById('ops-toggle');
+  btn.classList.toggle('active', opsMode === 'expanded');
+
+  applyLaneLayout();
+  updateOpsIndicator();
+}
+```
+
+### Layout Dispatch
+
+Central routing function — every layout trigger (initial load, LR/TB switch, ops toggle) calls this.
+
+```javascript
+function applyLaneLayout() {
+  if (!hasOps || opsMode === 'data-only') {
+    layoutDataOnly();
+  } else {
+    layoutExpanded();
+  }
+}
+```
+
+### Mode: Data-Only (Default)
+
+Hides ops nodes and any edge touching an ops node, then runs standard cytoscape-dagre on visible data elements.
+
+```javascript
+function layoutDataOnly() {
+  // Hide ops nodes (including background)
+  cy.nodes('[lane="ops"]').hide();
+
+  // Hide cross-lane edges; show data-internal edges
+  cy.edges().forEach(function(e) {
+    var sLane = e.source().data('lane');
+    var tLane = e.target().data('lane');
+    (sLane === 'ops' || tLane === 'ops') ? e.hide() : e.show();
+  });
+
+  // Ensure data nodes are visible
+  cy.nodes('[lane="data"]').show();
+
+  // Standard cytoscape-dagre layout on visible elements
+  cy.layout({
+    name: 'dagre',
+    rankDir: currentRankDir,
+    nodeSep: 60,
+    rankSep: 100,
+    padding: 40,
+    animate: true,
+    animationDuration: 300,
+  }).run();
+}
+```
+
+### Mode: Expanded (Two-Band Layout)
+
+Shows all elements, runs dagre.js **directly** (not cytoscape-dagre) for two independent passes, then shifts the ops band below the data band (LR) or to the right (TB). Cross-lane edges stay in Cytoscape for rendering but are excluded from both dagre passes.
+
+```javascript
+function layoutExpanded() {
+  var BAND_GAP = 80;   // px between data and ops bands
+  var BAND_PAD = 30;   // px padding inside ops background
+
+  // Show all elements so dimensions are available
+  cy.elements().show();
+
+  var dataNodes = cy.nodes('[lane="data"]');
+  var opsNodes  = cy.nodes('[lane="ops"]').not('#ops-band-bg');
+
+  if (opsNodes.empty()) return layoutDataOnly();
+
+  // --- Data band: dagre pass ---
+  var dg = new dagre.graphlib.Graph();
+  dg.setGraph({ rankdir: currentRankDir, nodesep: 60, ranksep: 100 });
+  dg.setDefaultEdgeLabel(function() { return {}; });
+
+  dataNodes.forEach(function(n) {
+    dg.setNode(n.id(), { width: n.outerWidth(), height: n.outerHeight() });
+  });
+  cy.edges().forEach(function(e) {
+    if (e.source().data('lane') === 'data' && e.target().data('lane') === 'data') {
+      dg.setEdge(e.source().id(), e.target().id());
+    }
+  });
+  dagre.layout(dg);
+
+  // --- Ops band: dagre pass ---
+  var og = new dagre.graphlib.Graph();
+  og.setGraph({ rankdir: currentRankDir, nodesep: 60, ranksep: 100 });
+  og.setDefaultEdgeLabel(function() { return {}; });
+
+  opsNodes.forEach(function(n) {
+    og.setNode(n.id(), { width: n.outerWidth(), height: n.outerHeight() });
+  });
+  cy.edges().forEach(function(e) {
+    if (e.source().data('lane') === 'ops' && e.target().data('lane') === 'ops') {
+      og.setEdge(e.source().id(), e.target().id());
+    }
+  });
+  dagre.layout(og);
+
+  // --- Compute offset to stack ops below data (LR) or right of data (TB) ---
+  var dataMax = -Infinity, opsMin = Infinity;
+
+  if (currentRankDir === 'LR') {
+    // Stack vertically: find data bottom, ops top
+    dg.nodes().forEach(function(id) {
+      var n = dg.node(id);
+      dataMax = Math.max(dataMax, n.y + n.height / 2);
+    });
+    og.nodes().forEach(function(id) {
+      var n = og.node(id);
+      opsMin = Math.min(opsMin, n.y - n.height / 2);
+    });
+  } else {
+    // Stack horizontally: find data right, ops left
+    dg.nodes().forEach(function(id) {
+      var n = dg.node(id);
+      dataMax = Math.max(dataMax, n.x + n.width / 2);
+    });
+    og.nodes().forEach(function(id) {
+      var n = og.node(id);
+      opsMin = Math.min(opsMin, n.x - n.width / 2);
+    });
+  }
+
+  var shift   = dataMax + BAND_GAP - opsMin;
+  var offsetX = currentRankDir === 'LR' ? 0 : shift;
+  var offsetY = currentRankDir === 'LR' ? shift : 0;
+
+  // --- Apply positions with animation ---
+  dataNodes.forEach(function(n) {
+    var pos = dg.node(n.id());
+    n.animate({ position: { x: pos.x, y: pos.y } }, { duration: 300 });
+  });
+
+  opsNodes.forEach(function(n) {
+    var pos = og.node(n.id());
+    n.animate(
+      { position: { x: pos.x + offsetX, y: pos.y + offsetY } },
+      { duration: 300 }
+    );
+  });
+
+  // --- Position ops background node from computed targets ---
+  var bgMinX = Infinity, bgMaxX = -Infinity;
+  var bgMinY = Infinity, bgMaxY = -Infinity;
+
+  opsNodes.forEach(function(n) {
+    var pos = og.node(n.id());
+    var tx  = pos.x + offsetX;
+    var ty  = pos.y + offsetY;
+    bgMinX = Math.min(bgMinX, tx - pos.width  / 2);
+    bgMaxX = Math.max(bgMaxX, tx + pos.width  / 2);
+    bgMinY = Math.min(bgMinY, ty - pos.height / 2);
+    bgMaxY = Math.max(bgMaxY, ty + pos.height / 2);
+  });
+
+  var bgNode = cy.getElementById('ops-band-bg');
+  bgNode.position({
+    x: (bgMinX + bgMaxX) / 2,
+    y: (bgMinY + bgMaxY) / 2,
+  });
+  bgNode.style({
+    'width':  (bgMaxX - bgMinX) + 2 * BAND_PAD,
+    'height': (bgMaxY - bgMinY) + 2 * BAND_PAD,
+  });
+  bgNode.show();
+
+  // Fit after node animations complete
+  setTimeout(function() { cy.fit(40); }, 320);
+}
+```
+
+### Ops Band Background Node
+
+A non-interactive Cytoscape node drawn behind the ops band. Added to elements only when `lane: 'ops'` nodes exist (see Initialization above).
+
+**Cytoscape style:**
+```javascript
+{
+  selector: '#ops-band-bg',
+  style: {
+    'background-color': 'var(--color-ops-band-bg)',   // rgba(155, 135, 110, 0.06)
+    'border-width': 1,
+    'border-color': 'var(--color-ops-band-border)',    // #E5DFD6
+    'border-style': 'dashed',
+    'shape': 'roundrectangle',
+    'label': 'Ops / Run Control',
+    'text-valign': 'top',
+    'text-halign': 'center',
+    'text-margin-y': -6,
+    'font-size': '11px',
+    'color': '#9E9790',
+    'font-family': '"DM Sans", sans-serif',
+    'font-weight': 600,
+    'text-transform': 'uppercase',
+    'letter-spacing': '0.05em',
+    'z-index': 0,
+    'events': 'no',
+    'overlay-opacity': 0,
+    'text-outline-width': 0,
+  }
+}
+```
+
+**Note:** Cytoscape uses string values for CSS custom properties in its style blocks. Use the token names from `design-system.md` as comments but resolve to concrete values in the generated HTML if Cytoscape does not support `var()`.
+
+### Cross-Lane Edges
+
+Edges connecting a `data` node to an `ops` node (or vice versa) — typically `type: 'control_dep'`:
+
+- **Data-only mode:** hidden alongside their ops endpoint (the `layoutDataOnly` hide loop covers this)
+- **Expanded mode:** visible — rendered as bezier curves between bands
+- **Both dagre passes:** excluded — they don't influence the ranking of either band (the edge-classification `if` guards in `layoutExpanded` handle this)
+
+No additional styling needed — cross-lane edges inherit the `control_dep` dashed terracotta style from the base Cytoscape stylesheet.
+
+### Node Click Handler Update
+
+Guard the click handler so the background node never opens the side panel:
+
+```javascript
+cy.on('tap', 'node', function(evt) {
+  var node = evt.target;
+  if (node.id() === 'ops-band-bg') return;   // non-interactive background
+  openSidePanel(node.data());
+  // ... highlight connected edges (unchanged)
+});
+```
+
+### Integration with Layout Controls
+
+Update `setLayout()` to route through `applyLaneLayout()` so LR/TB switches respect the current ops mode:
+
+```javascript
+function setLayout(direction) {
+  currentRankDir = direction;
+  document.querySelectorAll('.layout-btn:not(.ops-toggle)').forEach(function(b) {
+    b.classList.remove('active');
+  });
+  event.target.classList.add('active');
+  applyLaneLayout();    // replaces direct cy.layout() call
+}
+
+function fitGraph() {
+  window._cy.fit(40);
+}
+```
+
+### Summary Header Ops Indicator
+
+Shows the current lane mode in the header stats area. Only rendered when ops nodes exist.
+
+**HTML** (appended to `.summary-right`):
+```html
+<span class="summary-stat ops-indicator" id="ops-indicator" style="display:none">
+  <span class="ops-indicator-dot"></span>
+  <span id="ops-indicator-text">main path only</span>
+</span>
+```
+
+**CSS:**
+```css
+.ops-indicator {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.ops-indicator-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--color-accent);
+}
+.ops-indicator.expanded .ops-indicator-dot {
+  background: var(--color-warning);
+}
+```
+
+**JS:**
+```javascript
+// Call once at init if hasOps, and on every toggleOps()
+function updateOpsIndicator() {
+  var el   = document.getElementById('ops-indicator');
+  var text = document.getElementById('ops-indicator-text');
+  if (!el) return;
+  el.style.display = '';
+  if (opsMode === 'expanded') {
+    el.classList.add('expanded');
+    text.textContent = 'ops expanded';
+  } else {
+    el.classList.remove('expanded');
+    text.textContent = 'main path only';
+  }
+}
 ```
 
 ---

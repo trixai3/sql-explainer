@@ -46,6 +46,10 @@ Complete CSS design tokens for the SQL Explainer. Copy this entire `:root` block
   --color-error-light:    #FDE8E8;
   --color-info:           #2A7B9B;
   --color-info-light:     #E4F2F7;
+
+  /* --- OPS BAND (dual-lane DAG) --- */
+  --color-ops-band-bg:     rgba(155, 135, 110, 0.06);  /* very subtle warm tint behind ops nodes */
+  --color-ops-band-border: #E5DFD6;                     /* dashed border around ops band */
 }
 ```
 

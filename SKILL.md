@@ -5,7 +5,7 @@ description: "Explain or visualize unfamiliar SQL as a shareable HTML DAG with C
 
 # SQL Explainer
 
-Transform any complex SQL — queries, DML statements, stored procedures, multi-statement scripts — into an interactive, visual HTML explainer. The output is a single HTML file that shows the SQL's logic as an interactive DAG — with color-coded nodes for CTEs, source tables, and write targets, click-to-expand annotations, business-level explanations, and risk flags. By default the file may load fonts and graph libraries from CDNs, so it is portable for sharing but not fully offline unless the user asks for offline mode.
+Transform any complex SQL — queries, DML statements, stored procedures, multi-statement scripts — into an interactive, visual HTML explainer. The output is a single HTML file that shows the SQL's logic as an interactive DAG — with color-coded nodes for CTEs, source tables, and write targets, click-to-expand annotations, business-level explanations, and risk flags. For procedures and audited pipelines, separate the **main data path** from **run-control / audit bookkeeping** so the artifact stays readable. By default the file may load fonts and graph libraries from CDNs, so it is portable for sharing but not fully offline unless the user asks for offline mode.
 
 ## First-Run Welcome
 
@@ -53,7 +53,7 @@ Invoke a subagent using the prompt in `sql-analyzer.md`. Pass it:
 - The raw SQL text
 - Any dialect hint from the user or file header
 
-The analyzer returns structured JSON with `metadata`, `nodes[]`, and `edges[]`. See `sql-analyzer.md` for the full JSON contract and all analysis rules.
+The analyzer returns structured JSON with `metadata`, `nodes[]`, and `edges[]`. Each node should also be tagged with `lane: 'data' | 'ops'` so the renderer can keep operational bookkeeping out of the main path by default. See `sql-analyzer.md` for the full JSON contract and all analysis rules.
 
 **Decision gate after analysis:**
 - If `metadata.simpleQuery` is `true` (simple read-only SELECT, no joins/windows/CTEs), return a concise **text explanation** instead of HTML — unless the user explicitly asked for the artifact.
@@ -70,9 +70,14 @@ Generate a single HTML file with embedded CSS and JavaScript using the analysis 
 
 **Build order:**
 
-1. **HTML shell** — page structure with graph container (left/main area) and side panel (right, initially collapsed). Include Cytoscape.js from CDN, Google Fonts link, all CSS, and a summary header.
+1. **HTML shell** — page structure with graph container (left/main area), side panel (right, initially collapsed), and graph controls. Include Cytoscape.js from CDN, Google Fonts link, all CSS, a summary header, and a `Show Ops` control whenever `lane: 'ops'` nodes exist.
 
-2. **Cytoscape.js DAG** — render all `nodes[]` and `edges[]` from the analysis JSON. Use the `dagre` layout (hierarchical, left-to-right or top-to-bottom). Color nodes by type. Style edges by type (solid for data-flow, dashed for correlated/filter_dep/control_dep). Enable pan, zoom, and click interactions.
+2. **Cytoscape.js DAG** — render the primary graph from `lane: 'data'` nodes first. Use the `dagre` layout (hierarchical, left-to-right or top-to-bottom). Color nodes by type. Style edges by type (solid for data-flow, dashed for correlated/filter_dep/control_dep). If `lane: 'ops'` nodes exist:
+   - Default first view shows only data-lane nodes and edges so the graph reads as `main path only`
+   - Render a `Show Ops (N)` toggle only when ops nodes exist
+   - Expanded mode reveals all nodes and edges, but layouts data-lane and ops-lane subsets independently
+   - In expanded mode, call the `dagre` library directly (not `cytoscape-dagre`) to run two passes, then shift the ops band below data for `LR` or to the right for `TB`
+   - Add a labeled Cytoscape background rectangle behind the ops band, and keep cross-lane edges visible without letting them influence the dagre ranking
 
 3. **Side panel** — clicking any node opens a tabbed side panel with data from that node's JSON. Three tabs:
    - **Overview & SQL**: type badge, What (data logic), Why (business meaning), key points (rendered as label chips), operation badge (for target nodes), MERGE branches (for MERGE nodes), full syntax-highlighted SQL
@@ -80,7 +85,7 @@ Generate a single HTML file with embedded CSS and JavaScript using the analysis 
    - **Risks (N)**: risk flag badges from `risks[]` — tab only appears when risks exist
    The panel has a drag handle on its left edge. Clicking the graph background closes the panel.
 
-4. **Summary header** — from `metadata`: title, summary one-liner, node/edge/risk counts, color legend for node types.
+4. **Summary header** — from `metadata`: title, summary one-liner, node/edge/risk counts, and, when relevant, an ops indicator such as `main path only` / `ops expanded`.
 
 5. **Polish** — transitions, responsive layout (panel below graph on mobile), keyboard navigation (Escape to close panel), subtle animations.
 
@@ -88,6 +93,14 @@ Generate a single HTML file with embedded CSS and JavaScript using the analysis 
 - The output must be a single HTML file. By default it may load Google Fonts and graph libraries from CDNs.
 - CDN links: `https://unpkg.com/cytoscape@3/dist/cytoscape.min.js` and `https://unpkg.com/cytoscape-dagre@2/cytoscape-dagre.js` and `https://unpkg.com/dagre@0.8/dist/dagre.min.js`
 - If the user explicitly asks for offline mode, inline or vendor the JS libraries and fall back to local/system fonts.
+- Use `node.lane` from the analyzer when present. If it is missing, infer it conservatively:
+  - `data`: source tables, CTEs, temp/materialized intermediates, stage/final write targets
+  - `ops`: guards, row-count captures, audit inserts, skip/failure bookkeeping
+- When `ops` nodes exist, the default first view should prioritize `lane: 'data'`. Audit/count/branch nodes should not be interwoven into the center of the main DAG.
+- In data-only mode, exclude ops nodes and any cross-lane edges from the graph entirely. Do not create a fake cluster node.
+- In expanded mode, run two independent dagre passes and vertically stack the results for `LR` or horizontally stack them for `TB`.
+- In expanded mode, keep cross-lane edges in Cytoscape so they render between bands, but exclude them from both dagre passes.
+- In expanded mode, draw a labeled Cytoscape background node behind the ops band instead of using CSS overlays.
 - Side panel uses `position: fixed` on desktop, slides in from the right
 - Wrap all JS in an IIFE
 - SQL code blocks use `white-space: pre-wrap` — no horizontal scrollbars
@@ -115,6 +128,10 @@ Every node follows the same structure: **What** explains the data logic in one s
 ### Risk Flags Are First-Class
 
 Risk flags are not afterthoughts — they're one of the most valuable outputs. A data engineer looking at unfamiliar SQL wants to know: "Where could this query silently produce wrong results?" Highlight risks prominently with warning icons and clear explanations of the consequence.
+
+### Separate Data Flow From Run Bookkeeping
+
+For stored procedures, the main question is usually: "How does data move from source to target?" Audit logging, row counts, success/failure branches, and transaction control matter, but they are secondary. Keep those nodes available without letting them fragment the main visual story. The default view should answer the data-flow question first; the ops view should answer the run-control question second.
 
 ### Show the SQL, Annotate the Logic
 

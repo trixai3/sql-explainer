@@ -37,6 +37,7 @@ Return a single JSON object with this structure:
       "id": "string — unique identifier, e.g. 'customer_totals', 'analytics_customer_summary'",
       "label": "string — display name in the graph",
       "type": "string — one of: source_table, filter_cte, transform_cte, aggregate_cte, final_output, target_table",
+      "lane": "string — 'data' | 'ops'. 'data' is the main business/data pipeline; 'ops' is guard/count/audit/run-control bookkeeping",
       "what": "string — one sentence: what this node does to the data (logic-level)",
       "why": "string — one sentence: why this exists in the pipeline (business meaning)",
       "keyPoints": [
@@ -71,6 +72,7 @@ Return a single JSON object with this structure:
 - `columnMappings` is for CTE/subquery/final_output nodes. `columnsOut` is for source_table/target_table nodes. A target_table with upstream CTE mappings may have both.
 - `mergeBranches` is only present on target_table nodes with `operation: 'MERGE'`.
 - `sql` for source_table and target_table should be `null` — the renderer builds a preview from the node metadata.
+- `lane: 'data'` means this node belongs on the primary graph path. `lane: 'ops'` means it belongs in the operational/control view and should not interrupt the main data path by default.
 - `parseGaps` should list anything the analyzer could not fully resolve. Never invent missing structure.
 
 ---
@@ -90,6 +92,7 @@ Parse the SQL using LLM understanding (no parser library). Extract:
 - **Control dependencies** — guarded execution conditions such as `IF EXISTS`, `WHILE EXISTS`, or branch predicates that determine whether a write statement runs
 - **Column lineage** — structured as `{ inputs, transform, output, reason? }` mappings. `transform` should copy the **full SQL expression as written** (e.g. `SUM(fo.amount)`, the complete `CASE…END` block) — never paraphrase as just `SUM()`. Use `null` for pass-throughs. Populate `reason` for non-trivial transforms.
 - **Subqueries** — classify by location (see Subquery Rules below)
+- **Operational vs data lane** — decide whether each node belongs on the main data path (`lane: 'data'`) or the operational/control path (`lane: 'ops'`)
 
 **Build the dependency graph:**
 ```
@@ -136,6 +139,13 @@ For each node, produce three explanation layers:
 | `aggregate_cte` | CTEs that GROUP BY, use window functions, or aggregate                                     |
 | `final_output`  | Terminal query for read-only SQL                                                           |
 | `target_table`  | Table/view written or defined by DML / DDL                                                 |
+
+**Lane classification:**
+
+| Lane   | When to assign                                                                                                                                                                                |
+| ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `data` | Source tables, CTEs, subqueries, temp/materialized intermediate tables, stage tables, final write targets, and any node that directly produces, reshapes, persists, or compares business data |
+| `ops`  | Guard queries, row-count captures into variables, audit log reads/writes, skip/failure bookkeeping, branch-only observability nodes, and other pipeline-run control artifacts                 |
 
 **Risk flag detection — check each node for:**
 
@@ -186,6 +196,19 @@ DML / procedure risks:
 - Cross-statement writes that feed later reads → carry dependency across
 - Control flow → procedural annotations; guard queries → `type:'control_dep'` edges
 - Only omit when dialect syntax is too ambiguous to recover safely
+
+### Operational Lane Rules
+
+- Keep the **main business/data pipeline** in `lane: 'data'` even when it appears inside a procedure.
+- Put **guard / run-control / observability** artifacts in `lane: 'ops'`:
+  - `IF EXISTS` / `WHILE EXISTS` guard queries
+  - `SELECT COUNT(*) INTO ...` and similar variable-capture statements
+  - `ops.pipeline_audit` or equivalent audit-log inserts
+  - skip / success / failure branch bookkeeping
+- Temp tables, stage tables, MERGE targets, UPDATE targets, and self-joins that materially produce or mutate datasets stay in `lane: 'data'`, not `ops`.
+- `BEGIN TRANSACTION`, `COMMIT`, and `ROLLBACK` usually do **not** become standalone nodes. Capture them in notes/risks unless representing them as nodes is the only safe way to preserve control flow.
+- `control_dep` edges commonly cross from `ops` to `data`; that's expected.
+- A `final_output` node can still be `lane: 'ops'` when it represents a boolean guard or a scalar operational metric rather than a user-facing dataset.
 
 ### Subquery Rules
 
