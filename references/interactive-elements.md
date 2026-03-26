@@ -3,16 +3,19 @@
 Implementation patterns for every interactive element type used in SQL Explainer output HTML. These patterns are meant to be composed into a single self-contained HTML file.
 
 ## Table of Contents
-1. [Cytoscape.js DAG Graph](#cytoscapejs-dag-graph)
-2. [Side Panel (Tabbed)](#side-panel-tabbed)
-3. [Resizable Side Panel](#resizable-side-panel)
-4. [Node Type Legend](#node-type-legend)
-5. [Summary Header](#summary-header)
-6. [SQL Code Block](#sql-code-block)
-7. [Searchable Column Lineage Table](#searchable-column-lineage-table)
-8. [Risk Flag Badges](#risk-flag-badges)
-9. [Tooltips](#tooltips)
-10. [Layout Controls](#layout-controls)
+- [Interactive Elements Reference](#interactive-elements-reference)
+  - [Table of Contents](#table-of-contents)
+  - [Cytoscape.js DAG Graph](#cytoscapejs-dag-graph)
+  - [Side Panel (Tabbed)](#side-panel-tabbed)
+  - [Resizable Side Panel](#resizable-side-panel)
+  - [Node Type Legend](#node-type-legend)
+  - [Summary Header](#summary-header)
+  - [SQL Code Block](#sql-code-block)
+  - [Searchable Column Lineage Table](#searchable-column-lineage-table)
+  - [Risk Flag Badges](#risk-flag-badges)
+  - [Tooltips](#tooltips)
+  - [Layout Controls](#layout-controls)
+  - [Node Type Badge (Side Panel)](#node-type-badge-side-panel)
 
 ---
 
@@ -49,42 +52,93 @@ The core visualization. Renders CTEs, source tables, and the final output as nod
 
     elements: {
       nodes: [
-        // Source tables — no columnMappings, just columnsOut (no transformation)
-        { data: { id: 'orders', label: 'orders', type: 'source_table', purpose: '...', sql: '...', columnsOut: ['order_id', 'customer_id', 'amount', 'status'], businessMeaning: '...', risks: [] } },
-        { data: { id: 'customers', label: 'customers', type: 'source_table', purpose: '...', sql: '...', columnsOut: ['id', 'first_name', 'last_name'], businessMeaning: '...', risks: [] } },
+        // --- NODE DATA MODEL ---
+        // Each node has: id, label, type, what, why, keyPoints[], sql, risks[]
+        //   what:      string — one sentence describing what this node does to the data (logic-level)
+        //   why:       string — one sentence explaining why this node exists (business meaning)
+        //   keyPoints: array of { label: string, text: string } — 2-5 data decisions
+        //              labels: 'Grain' | 'Filter' | 'Join' | 'Aggregation' | 'Derived' | 'Sort' | 'Note'
+        //              Grain is mandatory on non-source nodes
+        // For CTEs: + columnMappings[], sql (full CTE body)
+        // For source_table: + columnsOut[] (no transformation)
+        // For target_table: + operation, columnsOut[], mergeBranches[] (for MERGE)
 
-        // CTEs — columnMappings: array of { inputs: string[], transform: string|null, output: string }
-        // transform: null = pass-through; string = operation label (e.g. 'SUM()', 'CONCAT()', 'CASE')
+        // Source tables — no columnMappings, just columnsOut
+        { data: { id: 'orders', label: 'orders', type: 'source_table',
+            what: 'Raw orders table from production database',
+            why: 'Primary fact table for all order-based metrics',
+            keyPoints: [],
+            sql: null, columnsOut: ['order_id', 'customer_id', 'amount', 'status'], risks: [] } },
+        { data: { id: 'customers', label: 'customers', type: 'source_table',
+            what: 'Customer dimension table',
+            why: 'Source of customer identity attributes for enrichment joins',
+            keyPoints: [],
+            sql: null, columnsOut: ['id', 'first_name', 'last_name'], risks: [] } },
+
+        // CTEs — columnMappings: array of { inputs: string[], transform: string|null, output: string, reason?: string }
+        // transform: null = pass-through; string = full SQL expression (e.g. 'SUM(amount)', 'CONCAT(first_name, last_name)')
         // inputs: [] = new computed column with no single source (e.g. CURRENT_DATE())
-        { data: { id: 'raw_orders', label: 'raw_orders', type: 'filter_cte', purpose: '...', sql: '...', columnMappings: [
+        { data: { id: 'raw_orders', label: 'raw_orders', type: 'filter_cte',
+            what: 'Filters orders to completed status only',
+            why: 'Excludes cancelled/pending orders so downstream metrics reflect real revenue',
+            keyPoints: [
+              { label: 'Grain', text: 'One row per order_id — unchanged from source' },
+              { label: 'Filter', text: 'WHERE status = \'completed\' — excludes cancelled and pending' }
+            ],
+            sql: '...', columnMappings: [
           { inputs: ['order_id'], transform: null, output: 'order_id' },
           { inputs: ['customer_id'], transform: null, output: 'customer_id' },
           { inputs: ['amount'], transform: null, output: 'amount' },
-        ], businessMeaning: '...', risks: [...] } },
-        { data: { id: 'agg_by_cust', label: 'agg_by_cust', type: 'aggregate_cte', purpose: '...', sql: '...', columnMappings: [
+        ], risks: [...] } },
+        { data: { id: 'agg_by_cust', label: 'agg_by_cust', type: 'aggregate_cte',
+            what: 'Aggregates completed orders to one row per customer with lifetime spend',
+            why: 'Produces the customer-level spend metric used for tier classification and churn scoring',
+            keyPoints: [
+              { label: 'Grain', text: 'One row per customer_id' },
+              { label: 'Join', text: 'INNER customers — enriches with name; unmatched orders are dropped' },
+              { label: 'Aggregation', text: 'SUM(amount) as total_spend — lifetime value across all completed orders' }
+            ],
+            sql: '...', columnMappings: [
           { inputs: ['customer_id'], transform: null, output: 'customer_id' },
-          { inputs: ['amount'], transform: 'SUM()', output: 'total_spend',
+          { inputs: ['amount'], transform: 'SUM(amount)', output: 'total_spend',
             reason: 'Lifetime spend across completed orders, used for tier classification' },
-          { inputs: ['first_name', 'last_name'], transform: 'CONCAT()', output: 'full_name',
+          { inputs: ['first_name', 'last_name'], transform: 'CONCAT(first_name, \' \', last_name)', output: 'full_name',
             reason: 'Display name for customer-facing reports — legal name format' },
           { inputs: [], transform: 'CURRENT_DATE()', output: 'run_date',
             reason: 'Snapshot date stamped on each row for incremental load tracking' },
-        ], businessMeaning: '...', risks: [...] } },
+        ], risks: [...] } },
 
         // Final output
-        { data: { id: 'final', label: 'Final Output', type: 'final_output', purpose: '...', sql: '...', columnMappings: [...], businessMeaning: '...', risks: [...] } },
+        { data: { id: 'final', label: 'Final Output', type: 'final_output',
+            what: 'Selects the final customer spend report with all enriched columns',
+            why: 'Terminal output returned to the caller or downstream consumer',
+            keyPoints: [
+              { label: 'Grain', text: 'One row per customer_id — same as agg_by_cust' }
+            ],
+            sql: '...', columnMappings: [...], risks: [...] } },
 
-        // FROM subquery pseudo-node (aliased) — treated like a regular graph node, but labeled as a subquery in human-facing text
+        // FROM subquery pseudo-node (aliased)
         { data: { id: 'category_spend', label: 'category_spend', alias: 'a', type: 'aggregate_cte',
-            purpose: 'Inline subquery: spend per customer per product category',
+            what: 'Aggregates order amounts by customer and product category',
+            why: 'Spend breakdown by category feeds the customer preference model',
+            keyPoints: [
+              { label: 'Grain', text: 'One row per customer_id per category' },
+              { label: 'Join', text: 'INNER orders × products — only orders with valid product references' },
+              { label: 'Aggregation', text: 'SUM(amount) — total spend within each category' }
+            ],
             sql: 'SELECT o.customer_id, p.category, SUM(o.amount) AS total\nFROM orders o JOIN products p ON o.product_id = p.id\nGROUP BY o.customer_id, p.category',
-            columnMappings: [...], businessMeaning: '...', risks: [],
-            isSubquery: true } },  // isSubquery flag for optional visual marker
+            columnMappings: [...], risks: [],
+            isSubquery: true } },  // isSubquery flag for visual marker
 
         // FROM subquery pseudo-node (no alias, derived name)
         { data: { id: 'subq_orders_products', label: 'subq_orders_products', type: 'transform_cte',
-            purpose: 'Unnamed inline subquery joining orders and products',
-            sql: '...', columnMappings: [...], businessMeaning: '...',
+            what: 'Joins orders with product details inline',
+            why: 'Enriches order rows with product metadata for downstream grouping',
+            keyPoints: [
+              { label: 'Grain', text: 'One row per order line item' },
+              { label: 'Join', text: 'INNER orders × products — drops orders with missing product_id' }
+            ],
+            sql: '...', columnMappings: [...],
             risks: ['Unnamed subquery with joins — consider extracting to a named CTE'],
             isSubquery: true } },
 
@@ -93,19 +147,27 @@ The core visualization. Renders CTEs, source tables, and the final output as nod
         // Target table — written by INSERT...SELECT (DML terminal node)
         { data: { id: 'analytics_customer_summary', label: 'analytics.customer_summary', type: 'target_table',
             operation: 'INSERT',
-            purpose: 'Append daily customer spend snapshot into analytics summary table',
+            what: 'Appends daily customer spend snapshot into the analytics summary table',
+            why: 'Materializes the daily spend roll-up; downstream dashboards and the BI layer read from this table',
+            keyPoints: [
+              { label: 'Grain', text: 'One row per customer_id per snapshot_date' },
+              { label: 'Note', text: 'Append-only INSERT — no dedup or upsert logic present' }
+            ],
             sql: null,  // target_table nodes use buildRelationPreview() instead of raw SQL
             columnsOut: ['customer_id', 'total_spend', 'snapshot_date'],
-            businessMeaning: 'Materializes the daily spend roll-up; downstream dashboards read from this table',
             risks: ['No idempotency guard — INSERT without MERGE/upsert means re-runs create duplicates'] } },
 
         // Target table — written by MERGE (shows operation type)
         { data: { id: 'dim_customers', label: 'warehouse.dim_customers', type: 'target_table',
             operation: 'MERGE',
-            purpose: 'Upsert customer dimension: insert new, update changed, soft-delete removed',
+            what: 'Upserts customer dimension: inserts new, updates changed, soft-deletes removed',
+            why: 'Maintains the slowly-changing dimension (SCD Type 1) for customer attributes used by all downstream analytics',
+            keyPoints: [
+              { label: 'Grain', text: 'One row per customer_id' },
+              { label: 'Note', text: 'Three MERGE branches: update changed, insert new, soft-delete removed' }
+            ],
             sql: null,
             columnsOut: ['customer_id', 'first_name', 'last_name', 'email', 'is_active', 'updated_at'],
-            businessMeaning: 'Slowly-changing dimension (SCD Type 1) for customer attributes',
             mergeBranches: [
               { condition: 'MATCHED AND source.updated_at > target.updated_at', action: 'UPDATE SET first_name, last_name, email, updated_at' },
               { condition: 'NOT MATCHED BY TARGET', action: 'INSERT (customer_id, first_name, last_name, email, is_active, updated_at)' },
@@ -116,18 +178,23 @@ The core visualization. Renders CTEs, source tables, and the final output as nod
         // Target table — CREATE TABLE AS (DDL terminal node)
         { data: { id: 'paid_customer_summary', label: 'paid_customer_summary', type: 'target_table',
             operation: 'CREATE TABLE',
-            purpose: 'Materialize paid customer spend as a new table',
+            what: 'Materializes paid customer spend as a new persistent table',
+            why: 'Creates a queryable table from the CTE pipeline for downstream joins and dashboards',
+            keyPoints: [
+              { label: 'Grain', text: 'One row per customer_id' },
+              { label: 'Filter', text: 'WHERE status = \'paid\' — only paid orders contribute to spend' }
+            ],
             sql: null,
             columnsOut: ['customer_id', 'total_spend', 'order_count'],
-            businessMeaning: 'Creates a persistent table from the CTE pipeline for downstream joins',
             risks: ['Destructive write — CREATE TABLE fails if table already exists; use CREATE OR REPLACE for idempotency'] } },
 
         // Guard query source — referenced by IF EXISTS in a procedure
         { data: { id: 'staging_raw_orders', label: 'staging.raw_orders', type: 'source_table',
-            purpose: 'Staging table checked by guard query before INSERT',
+            what: 'Staging table checked by guard query before INSERT',
+            why: 'Raw orders landed by the ingestion pipeline; guard checks for today\'s load before proceeding',
+            keyPoints: [],
             sql: null,
             columnsOut: ['order_id', 'customer_id', 'amount', 'load_date'],
-            businessMeaning: 'Raw orders landed by the ingestion pipeline; guard checks for today\'s load',
             risks: [] } },
       ].map((node) => ({
         ...node,
@@ -406,7 +473,7 @@ The core visualization. Renders CTEs, source tables, and the final output as nod
 The detail panel that slides in from the right when a node is clicked. Uses a 3-tab layout so each section gets its own dedicated vertical space — no more scrolling past long SQL to find column mappings.
 
 **Tabs:**
-1. **Overview & SQL** — business meaning + full syntax-highlighted SQL
+1. **Overview & SQL** — What/Why, key points, operation badge (target nodes), MERGE branches (MERGE nodes), full syntax-highlighted SQL
 2. **Columns (N)** — searchable column lineage table; N = output column count
 3. **Risks (N)** — shown only when risk flags exist; N = risk count
 
@@ -439,9 +506,20 @@ If `nodeData.isSubquery` is `true`, the side-panel type badge must say `Source/F
 
     <!-- Tab: Overview & SQL -->
     <div class="tab-content active" id="tab-content-overview">
+      <!-- What — one sentence: what this node does to the data -->
       <div class="panel-section">
-        <h3 class="panel-section-title">💼 Business Meaning</h3>
-        <p class="panel-business" id="panel-business"></p>
+        <h3 class="panel-section-title">What</h3>
+        <p class="panel-what" id="panel-what"></p>
+      </div>
+      <!-- Why — one sentence: business meaning / why this exists -->
+      <div class="panel-section">
+        <h3 class="panel-section-title">Why</h3>
+        <p class="panel-why" id="panel-why"></p>
+      </div>
+      <!-- Key Points — structured data decisions (Grain, Filter, Join, etc.) -->
+      <div class="panel-section" id="panel-keypoints-section" style="display:none">
+        <h3 class="panel-section-title">Key Points</h3>
+        <div id="panel-keypoints"></div>
       </div>
       <!-- Operation badge — shown only for target_table nodes -->
       <div class="panel-section" id="panel-operation-section" style="display:none">
@@ -449,11 +527,11 @@ If `nodeData.isSubquery` is `true`, the side-panel type badge must say `Source/F
       </div>
       <!-- MERGE branches — shown only for MERGE target nodes with mergeBranches data -->
       <div class="panel-section" id="panel-merge-section" style="display:none">
-        <h3 class="panel-section-title">🔀 MERGE Branches</h3>
+        <h3 class="panel-section-title">MERGE Branches</h3>
         <div id="panel-merge-branches"></div>
       </div>
       <div class="panel-section">
-        <h3 class="panel-section-title">🔍 SQL</h3>
+        <h3 class="panel-section-title">SQL</h3>
         <pre class="sql-block"><code id="panel-sql"></code></pre>
       </div>
     </div>
@@ -583,30 +661,64 @@ If `nodeData.isSubquery` is `true`, the side-panel type badge must say `Source/F
   color: var(--color-text-muted);
   margin: 0 0 var(--space-3) 0;
 }
-.panel-business {
+.panel-what, .panel-why {
   font-size: var(--text-base);
-  font-style: italic;
   color: var(--color-text);
   margin: 0;
   padding: var(--space-3) var(--space-4);
-  background: var(--color-accent-light);
+  background: var(--color-surface);
   border-radius: var(--radius-sm);
+}
+.panel-why {
+  font-style: italic;
+  background: var(--color-accent-light);
   border-left: 3px solid var(--color-accent);
 }
+
+/* Key points — structured label + text pairs */
+.key-point {
+  display: flex;
+  gap: var(--space-3);
+  align-items: baseline;
+  margin-bottom: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface);
+}
+.key-point-label {
+  display: inline-block;
+  min-width: 80px;
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  text-align: center;
+  color: #fff;
+  flex-shrink: 0;
+}
+.key-point-text {
+  font-size: var(--text-sm);
+  color: var(--color-text);
+  line-height: 1.4;
+}
+/* Label colors — each label category gets a distinct tint */
+.kp-grain       { background: var(--node-aggregate); }
+.kp-filter      { background: var(--node-filter); }
+.kp-join        { background: var(--node-transform); }
+.kp-aggregation { background: var(--node-aggregate); }
+.kp-derived     { background: #8B6DB0; }
+.kp-sort        { background: var(--node-source); }
+.kp-note        { background: var(--color-text-muted); }
 ```
 
 **JS — open/close/tab switching:**
 ```javascript
-function buildRelationPreview(nodeData) {
+function buildSourceRelationPreview(nodeData) {
   const cols = nodeData.columnsOut || [];
-  const isTarget = nodeData.type === 'target_table';
-  const lines = [
-    isTarget ? `-- target table: ${nodeData.label}` : `-- source table: ${nodeData.label}`
-  ];
-
-  if (isTarget) {
-    lines.push(`-- operation: ${nodeData.operation || 'write'}`);
-  }
+  const lines = [`-- source table: ${nodeData.label}`];
 
   if (cols.length === 0) {
     lines.push('-- columns: unknown');
@@ -658,8 +770,28 @@ function openSidePanel(nodeData) {
   } else {
     aliasEl.style.display = 'none';
   }
-  document.getElementById('panel-purpose').textContent   = nodeData.purpose;
-  document.getElementById('panel-business').textContent  = nodeData.businessMeaning;
+  document.getElementById('panel-purpose').textContent   = nodeData.what;
+
+  // What & Why
+  document.getElementById('panel-what').textContent  = nodeData.what;
+  document.getElementById('panel-why').textContent   = nodeData.why;
+
+  // Key Points
+  const kpSection = document.getElementById('panel-keypoints-section');
+  const kpContainer = document.getElementById('panel-keypoints');
+  const keyPoints = nodeData.keyPoints || [];
+  if (keyPoints.length > 0) {
+    kpContainer.innerHTML = keyPoints.map(function(kp) {
+      var labelClass = 'kp-' + kp.label.toLowerCase();
+      return '<div class="key-point">' +
+        '<span class="key-point-label ' + labelClass + '">' + kp.label + '</span>' +
+        '<span class="key-point-text">' + kp.text + '</span>' +
+      '</div>';
+    }).join('');
+    kpSection.style.display = '';
+  } else {
+    kpSection.style.display = 'none';
+  }
 
   // Operation badge — shown only for target_table nodes
   const opSection = document.getElementById('panel-operation-section');
@@ -689,8 +821,8 @@ function openSidePanel(nodeData) {
   // SQL
   document.getElementById('panel-sql').innerHTML =
     highlightSQL(
-      (nodeData.type === 'source_table' || nodeData.type === 'target_table')
-        ? buildRelationPreview(nodeData)
+      nodeData.type === 'source_table'
+        ? buildSourceRelationPreview(nodeData)
         : (nodeData.sql || '-- no SQL')
     );
 
