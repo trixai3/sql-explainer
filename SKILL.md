@@ -66,17 +66,11 @@ Use the deterministic renderer instead of composing the HTML app from prompt tex
 
 **Runtime path:**
 
-1. Save the analysis JSON to a file, or pipe it directly to the renderer.
+1. Save the analysis JSON to `tmp/<timestamp>.json` under the project root (create the `tmp/` directory if it doesn't exist). Use the same timestamp as the HTML output file.
 2. Run:
 
    ```bash
-   python3 scripts/render_sql_explainer.py --input analysis.json --output sql_explain_<timestamp>.html
-   ```
-
-   Or, if piping from stdin:
-
-   ```bash
-   python3 scripts/render_sql_explainer.py --input - --output sql_explain_<timestamp>.html
+   python3 scripts/render_sql_explainer.py --input tmp/<timestamp>.json --output sql_explain_<timestamp>.html
    ```
 
 3. The renderer already owns:
